@@ -230,6 +230,18 @@ export async function deletePlan(p: CardPlan) {
  * payment nor income. Plans whose bank keeps them in the balance never get one, and nothing changes.
  */
 export async function linkPlanCredits(plans: CardPlan[]): Promise<void> {
+  // A payment to the card taken for a plan credit by an earlier search: the link goes, and the payment counts again.
+  const linked = plans.filter((p) => p.creditTransactionId && p.creditSearch !== false);
+  if (linked.length) {
+    const { data } = await supabase.from('transactions').select('id, name').in('id', linked.map((p) => p.creditTransactionId!));
+    for (const r of (data ?? []) as any[]) {
+      if (!core.looksLikePayment(String(r.name ?? ''))) continue;
+      for (const p of linked.filter((x) => x.creditTransactionId === r.id)) {
+        if ((await supabase.from('payment_plans').update({ credit_transaction_id: null }).eq('id', p.id)).error) continue;
+        p.creditTransactionId = null; p.creditTxnId = null; p.creditDate = null;
+      }
+    }
+  }
   const open = plans.filter((p) => !p.creditTransactionId && !p.closedOn && p.creditSearch !== false);
   if (!open.length) return;
   const taken = new Set(plans.map((p) => p.creditTransactionId).filter(Boolean) as string[]);

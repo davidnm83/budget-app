@@ -205,3 +205,15 @@ describe('instalments with interest', () => {
   });
 });
 
+describe('a payment to the card close to a plan’s amount', () => {
+  it('is not taken for the bank’s plan credit', () => {
+    const p = { id: 'p', description: 'Order', months: 6, setupFee: 0, apr: 0, principal: 98.55, startDate: '2026-12-01', purchaseDate: '2026-11-06', purchaseTxnId: 'buy' };
+    const pay = { id: 'pay', date: '2026-11-09', amount: 98.87, name: 'Payment' };
+    expect(findPlanCredit(p, [pay])).toBe(null);
+    expect(findPlanCredit(p, [{ ...pay, name: 'PAYMENT THANK YOU', amount: 98.55 }])).toBe(null);
+    // A credit of exactly the amount, or one that names the plan, still is.
+    expect(findPlanCredit(p, [pay, { id: 'cr', date: '2026-11-07', amount: 98.55, name: 'CREDIT' }])?.id).toBe('cr');
+    expect(findPlanCredit(p, [{ id: 'cr2', date: '2026-11-07', amount: 98.2, name: 'INSTALLMENT PLAN' }])?.id).toBe('cr2');
+  });
+});
+

@@ -175,8 +175,16 @@ export function findPlanCredit<T extends { id: string; date: IsoDate; amount: nu
   const from = p.purchaseDate ?? monthsAfter(p.startDate, -2);
   const near = (t: T) => t.amount > 0 && Math.abs(t.amount - p.principal) <= Math.max(0.01, p.principal * 0.01) && t.date >= from && t.date <= p.startDate && !taken.has(t.id) && t.id !== p.purchaseTxnId;
   const list = txns.filter(near);
-  return list.find((t) => /instal+ment|plan|equal pay|pay over time/i.test(t.name)) ?? (list.length === 1 ? list[0] : null);
+  const named = list.find((t) => PLAN_WORDS.test(t.name));
+  if (named) return named;
+  // Without the plan in its name, only a credit of exactly the plan's amount, and never a payment you made to the card.
+  const exact = list.filter((t) => Math.abs(t.amount - p.principal) < 0.005 && !looksLikePayment(t.name));
+  return exact.length === 1 ? exact[0] : null;
 }
+
+const PLAN_WORDS = /instal+ment|plan|equal pay|pay over time/i;
+/** A payment made to the card ("PAYMENT THANK YOU", "Payment"), not a plan credit from the bank, unless it names the plan. */
+export const looksLikePayment = (name: string) => /payment|paiement|thank you|merci|pymt/i.test(name) && !PLAN_WORDS.test(name);
 
 /** Instalments of these plans dated in a range (for the planner and the bills calendar). */
 export function instalmentsBetween<T extends PaymentPlan>(plans: T[], from: IsoDate, to: IsoDate): { plan: T; inst: Instalment; count: number }[] {
