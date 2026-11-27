@@ -40,7 +40,7 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
   const now = today();
   const [{ data: accts }, { data: txns }] = await Promise.all([
     supabase.from('account_balances').select('id, kind, type, balance, statement_day, due_day').in('id', cards),
-    supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', addDays(now, -70)).eq('pending', false),
+    supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', addDays(now, -120)).eq('pending', false),
   ]);
   const minimums = await import('./cardMinimums').then((m) => m.loadMinimums()).catch(() => new Map());
   const ruleOf = (id: string) => minimums.get(id)?.rule ?? undefined;
@@ -50,7 +50,7 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
   const due = new Map<string, number>();
   const mins = new Map<string, number>(); // the statement's minimum still to pay, interest and fees included where the card's rule adds them
   // A statement already paid: its due date and what it asked for (in full, and its minimum), for the bill that paid it.
-  const paid = new Map<string, { due: string; full: number; minimum: number }>();
+  const paid = new Map<string, { due: string; full: number; minimum: number }[]>();
   for (const a of (accts ?? []) as any[]) {
     const owed = Math.max(0, Number(a.balance ?? 0)); // cards: amount owing is positive in balance
     const mine = plans.filter((p) => p.accountId === a.id);
@@ -61,12 +61,22 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
     let amount = Math.max(0, owed - mine.reduce((s, p) => s + planHeld(p, now), 0) - transfersOnStatement(bts, owed, now, now).held);
     if (a.statement_day && a.due_day) {
       const c = cardCycle(now, a.statement_day, a.due_day, !!minimums.get(a.id)?.mondays);
-      const st = cardStatement(owed, (txns ?? []).filter((x: any) => x.account_id === a.id).map((x: any) => ({ id: x.id, date: x.date, amount: Number(x.amount), name: x.name, importId: x.import_id })), c.lastClose, c.cycleDays, null, mine,
-        transfersOnStatement(bts, owed, c.lastClose, now), ruleOf(a.id), c.prevClose, statedBalance(minimums.get(a.id)?.checks, c.lastClose), a.kind === 'manual');
+      const mineTxns = (txns ?? []).filter((x: any) => x.account_id === a.id).map((x: any) => ({ id: x.id, date: x.date, amount: Number(x.amount), name: x.name, importId: x.import_id }));
+      const statementAt = (cy: ReturnType<typeof cardCycle>) => cardStatement(owed, mineTxns, cy.lastClose, cy.cycleDays, null, mine,
+        transfersOnStatement(bts, owed, cy.lastClose, now), ruleOf(a.id), cy.prevClose, statedBalance(minimums.get(a.id)?.checks, cy.lastClose), a.kind === 'manual');
+      const st = statementAt(c);
+      // The two statements before: each month's payment keeps what its own statement asked for.
+      const before: { due: string; full: number; minimum: number }[] = [];
+      for (let cy = c, k = 0; k < 2; k++) {
+        cy = cardCycle(cy.prevClose, a.statement_day, a.due_day, !!minimums.get(a.id)?.mondays);
+        const old = statementAt(cy);
+        if (old.statementOwed > 0) before.push({ due: cy.due, full: old.statementOwed, minimum: minimumPayment(old.statementOwed, ruleOf(a.id)) });
+      }
+      paid.set(a.id, before);
       // A statement that's all on a balance transfer still asks for its minimum.
       if (st.leftToPay > 0 || st.minimumLeft) amount = Math.max(st.leftToPay, st.minimumLeft ?? 0);
       if (st.leftToPay > 0 || st.minimumLeft) mins.set(a.id, st.minimumLeft ?? 0);
-      else if (st.statementOwed > 0) paid.set(a.id, { due: c.due, full: st.statementOwed, minimum: minimumPayment(st.statementOwed, ruleOf(a.id)) });
+      else if (st.statementOwed > 0) before.push({ due: c.due, full: st.statementOwed, minimum: minimumPayment(st.statementOwed, ruleOf(a.id)) });
     }
     due.set(a.id, round2(amount));
   }
@@ -74,10 +84,9 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
     if (!r.card_account_id || !r.card_rule || r.card_rule === 'custom' || !due.has(r.card_account_id)) return r;
     const full = due.get(r.card_account_id)!;
     const amount = r.card_rule === 'minimum' ? mins.get(r.card_account_id) ?? minimumPayment(full, minimums.get(r.card_account_id)?.rule ?? undefined) : full;
-    // The occurrence for the statement just paid keeps that statement's amount; later ones follow the balance.
-    const p = paid.get(r.card_account_id);
-    const until = p ? { date: addDays(p.due, 3), amount: -(r.card_rule === 'minimum' ? p.minimum : p.full) } : null;
-    return { ...r, amount: -amount, estimated: true, amount_until: until };
+    // Occurrences for earlier statements (and the last one, once paid) keep what each asked for; later ones follow the balance.
+    const until = (paid.get(r.card_account_id) ?? []).map((p) => ({ date: addDays(p.due, 3), amount: -(r.card_rule === 'minimum' ? p.minimum : p.full) }));
+    return { ...r, amount: -amount, estimated: true, amount_until: until.length ? until : null };
   });
 }
 

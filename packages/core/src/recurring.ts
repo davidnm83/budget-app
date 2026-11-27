@@ -23,12 +23,21 @@ export interface Recurring {
   active: boolean;
   /** Shown in the planner this many days before each due date (a card paid ahead of its due day). */
   lead_days?: number | null;
-  /** Occurrences due on or before `date` are for this amount instead (a card's statement already paid, while later ones follow the new balance). */
-  amount_until?: { date: IsoDate; amount: number } | null;
+  /**
+   * Occurrences due on or before `date` are for this amount instead: a card's earlier statements, each for what it asked,
+   * while later ones follow the balance. With several, each occurrence takes the first whose date it's on or before.
+   */
+  amount_until?: { date: IsoDate; amount: number } | { date: IsoDate; amount: number }[] | null;
   /** The credit card this bill pays (its amount follows the card's statement). */
   card_account_id?: string | null;
   /** A notification the morning its payment is planned. Empty: on for card payments, off for other bills. */
   remind_on_day?: boolean | null;
+}
+
+/** The amount of the occurrence due on `d`: an earlier statement's (see `amount_until`), else the bill's. */
+export function amountOn(r: Pick<Recurring, 'amount' | 'amount_until'>, d: IsoDate): number {
+  const list = Array.isArray(r.amount_until) ? r.amount_until : r.amount_until ? [r.amount_until] : [];
+  return [...list].sort((a, b) => a.date.localeCompare(b.date)).find((u) => d <= u.date)?.amount ?? r.amount;
 }
 
 /** Whether a bill notifies on the day its payment is planned (see `remind_on_day`). */

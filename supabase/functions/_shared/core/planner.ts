@@ -11,7 +11,7 @@
  */
 import { addDays, type IsoDate } from './dates.ts';
 import { round2 } from './money.ts';
-import { matchDues, occurrences, remindsOnDay, type PostedTxn, type Recurring } from './recurring.ts';
+import { amountOn, matchDues, occurrences, remindsOnDay, type PostedTxn, type Recurring } from './recurring.ts';
 
 export interface PlanEntry {
   id: string;
@@ -65,7 +65,7 @@ export function expandPlan(recurring: Recurring[], entries: PlanEntry[], from: I
       const date = o?.date ?? (r.lead_days ? addDays(d, -r.lead_days) : d);
       if (date < from || date > to) continue;
       out.push({
-        key: `r:${r.id}:${d}`, date, description: o?.description ?? r.name, amount: o ? Number(o.amount) : r.amount_until && d <= r.amount_until.date ? r.amount_until.amount : r.amount,
+        key: `r:${r.id}:${d}`, date, description: o?.description ?? r.name, amount: o ? Number(o.amount) : amountOn(r, d),
         accountId: o?.account_id ?? r.account_id, categoryId: r.category_id, estimated: r.estimated, matchText: r.match_text,
         recurringId: r.id, occurrenceDate: d, entryId: o?.id ?? null, transfer: false, matchedTxnId: o?.matched_transaction_id ?? null, ...(o?.no_match ? { noMatch: true } : {}), ...(o?.bank_done ? { bankDone: true } : {}),
         ...(remindsOnDay(r) ? { remindOnDay: true } : {}),
