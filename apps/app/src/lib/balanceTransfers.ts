@@ -53,7 +53,7 @@ async function withHistory(list: CardTransfer[]): Promise<void> {
   const from = addDays(open.reduce((m, t) => (t.date < m ? t.date : m), now), -40);
   const [{ data: accts }, { data: rows }] = await Promise.all([
     supabase.from('account_balances').select('id, balance, statement_day, due_day, apr').in('id', cards),
-    supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', from).eq('pending', false).limit(5000),
+    supabase.from('transactions').select('id, account_id, date, amount, name, import_id, is_transfer').in('account_id', cards).gte('date', from).eq('pending', false).limit(5000),
   ]);
   const { loadMinimums, onStatementDays } = await import('./cardMinimums');
   const minimums = await loadMinimums().catch(() => new Map<string, import('./cardMinimums').CardMinimum>());
@@ -62,7 +62,7 @@ async function withHistory(list: CardTransfer[]): Promise<void> {
     const mine = open.filter((t) => t.toAccountId === a.id);
     const m = minimums.get(a.id);
     const v = onStatementDays(a.statement_day, m, ((rows ?? []) as any[]).filter((r) => r.account_id === a.id)
-      .map((r) => ({ id: r.id as string, date: r.date as string, amount: Number(r.amount), name: r.name as string | null, importId: r.import_id as string | null })),
+      .map((r) => ({ id: r.id as string, date: r.date as string, amount: Number(r.amount), name: r.name as string | null, importId: r.import_id as string | null, transfer: !!r.is_transfer })),
       plans.filter((p) => p.accountId === a.id));
     const heldOn = (d: string) => v.plans.reduce((s, p) => s + planHeld(p, d), 0);
     const closes: string[] = [];

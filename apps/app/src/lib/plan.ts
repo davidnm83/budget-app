@@ -40,7 +40,7 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
   const now = today();
   const [{ data: accts }, { data: txns }] = await Promise.all([
     supabase.from('account_balances').select('id, kind, type, balance, statement_day, due_day').in('id', cards),
-    supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', addDays(now, -120)).eq('pending', false),
+    supabase.from('transactions').select('id, account_id, date, amount, name, import_id, is_transfer').in('account_id', cards).gte('date', addDays(now, -120)).eq('pending', false),
   ]);
   const { loadMinimums, onStatementDays } = await import('./cardMinimums');
   const minimums = await loadMinimums().catch(() => new Map<string, import('./cardMinimums').CardMinimum>());
@@ -63,7 +63,7 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
     if (a.statement_day && a.due_day) {
       const c = cardCycle(now, a.statement_day, a.due_day, !!minimums.get(a.id)?.mondays);
       // With the dates statements go by (a bank may put the closing day's purchases on the next statement).
-      const v = onStatementDays(a.statement_day, minimums.get(a.id), (txns ?? []).filter((x: any) => x.account_id === a.id).map((x: any) => ({ id: x.id, date: x.date, amount: Number(x.amount), name: x.name, importId: x.import_id })), mine);
+      const v = onStatementDays(a.statement_day, minimums.get(a.id), (txns ?? []).filter((x: any) => x.account_id === a.id).map((x: any) => ({ id: x.id, date: x.date, amount: Number(x.amount), name: x.name, importId: x.import_id, transfer: !!x.is_transfer })), mine);
       const statementAt = (cy: ReturnType<typeof cardCycle>) => cardStatement(owed, v.txns, cy.lastClose, cy.cycleDays, null, v.plans,
         transfersOnStatement(bts, owed, cy.lastClose, now), ruleOf(a.id), cy.prevClose, statedBalance(minimums.get(a.id)?.checks, cy.lastClose), a.kind === 'manual');
       const st = statementAt(c);

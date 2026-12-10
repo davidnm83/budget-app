@@ -85,10 +85,10 @@ export function AccountSheet({ account, accounts, onClose, onChanged }: {
       const all: Txn[] = [];
       for (let p = 0; ; p += 1000) {
         // Ids too: a card's statement tells plan and transfer movements apart by them.
-        let q = supabase.from('transactions').select('id, date, amount, name, import_id').eq('account_id', account.id).eq('pending', false);
+        let q = supabase.from('transactions').select('id, date, amount, name, import_id, is_transfer').eq('account_id', account.id).eq('pending', false);
         if (account.type !== 'loan') q = q.gte('date', from.toISOString().slice(0, 10));
         const { data } = await q.order('date', { ascending: false }).range(p, p + 999);
-        all.push(...(data ?? []).map((r: any) => ({ id: r.id, date: r.date, amount: Number(r.amount), name: r.name, importId: r.import_id })));
+        all.push(...(data ?? []).map((r: any) => ({ id: r.id, date: r.date, amount: Number(r.amount), name: r.name, importId: r.import_id, transfer: !!r.is_transfer })));
         if (!data || data.length < 1000) break;
       }
       setHistory(all);

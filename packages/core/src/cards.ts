@@ -91,7 +91,7 @@ export function cardStatus(owedNow: number, txns: { date: IsoDate; amount: numbe
  * statement doesn't ask for that. The purchase and the bank's plan credit are plan movements: they
  * count as neither spending nor payments, so a $1,800 plan credit no longer looks like a payment.
  */
-export function cardStatement(owedNow: number, txns: { id?: string; date: IsoDate; amount: number; name?: string | null; importId?: string | null }[], lastClose: IsoDate, cycleDays: number, apr: number | null, plans: PlanOnCard[] = [],
+export function cardStatement(owedNow: number, txns: { id?: string; date: IsoDate; amount: number; name?: string | null; importId?: string | null; transfer?: boolean | null }[], lastClose: IsoDate, cycleDays: number, apr: number | null, plans: PlanOnCard[] = [],
   transfers: { held: number; moves: (string | null | undefined)[] } = { held: 0, moves: [] }, rule: MinimumRule = DEFAULT_MINIMUM, prevCloseAt?: IsoDate,
   /** The statement's balance as you entered it from the bank (a statement check), when there is one for this close. */
   stated?: number | null,
@@ -113,9 +113,9 @@ export function cardStatement(owedNow: number, txns: { id?: string; date: IsoDat
   const statementOwed = stated == null ? worked
     : round2(Math.max(0, [stated, stated - held + onPlans.unlisted].sort((a, b) => Math.abs(a - worked) - Math.abs(b - worked))[0]));
   const real = after.filter((t) => !(t.id && moves.has(t.id)));
-  // A credit is a payment when it says so (or has no text); any other (a refund, a return) takes away from this cycle's
-  // spending instead: banks don't count it toward the statement or its minimum.
-  const isPayment = (t: { amount: number; name?: string | null }) => t.amount > 0 && (!t.name || looksLikePayment(t.name));
+  // A credit is a payment when it's a transfer (paid from your own account) or says so (or has no text); any other (a refund,
+  // a return) takes away from this cycle's spending instead: banks don't count it toward the statement or its minimum.
+  const isPayment = (t: { amount: number; name?: string | null; transfer?: boolean | null }) => isCardPayment(t);
   const paidSince = round2(real.filter(isPayment).reduce((s, t) => s + t.amount, 0));
   const spentThisCycle = round2(real.filter((t) => !isPayment(t)).reduce((s, t) => s - t.amount, 0));
   const statementLeft = round2(Math.max(0, statementOwed - paidSince));
@@ -160,6 +160,9 @@ export interface BalanceTransfer {
   history?: TransferLeft[];
 }
 
+/** A credit on a card that pays it: a transfer from your own account, or one whose text says it's a payment (or has none). Others are refunds. */
+export const isCardPayment = (t: { amount: number; name?: string | null; transfer?: boolean | null }) => t.amount > 0 && (!!t.transfer || !t.name || looksLikePayment(t.name));
+
 /** What was left of a transfer at the end of a day, from that day on (see transferLedger). */
 export interface TransferLeft { date: IsoDate; left: number }
 /** What was left of a transfer at the end of `date`, or null when that isn't known. */
@@ -182,7 +185,7 @@ export function leftOn(history: TransferLeft[] | null | undefined, date: IsoDate
 export function transferLedger(o: {
   transfers: (BalanceTransfer & { leftAmount?: number | null; leftOn?: IsoDate | null })[];
   /** The card's transactions (by the dates statements go by), from before the first transfer to today. */
-  txns: { id?: string; date: IsoDate; amount: number; name?: string | null }[];
+  txns: { id?: string; date: IsoDate; amount: number; name?: string | null; transfer?: boolean | null }[];
   /** Owed on the card now, as the bank's balance has it (positive). */
   owedNow: number;
   /** Plan purchases inside the bank's balance on a date (not the regular balance). */
@@ -231,7 +234,7 @@ export function transferLedger(o: {
     for (const t of list) if (startOf(t) === d && !seg.has(t.id)) seg.set(t.id, round2(t.amount + t.fee));
     // Charges first, so a payment the same day finds them.
     for (const x of txns.filter((y) => y.date === d).sort((a, b) => a.amount - b.amount)) {
-      const pays = x.amount > 0 && !(x.id && (own.has(x.id) || o.moves?.has(x.id))) && (!x.name || looksLikePayment(x.name));
+      const pays = !(x.id && (own.has(x.id) || o.moves?.has(x.id))) && isCardPayment(x);
       const regular = owed - sum() - held(d);
       owed = round2(owed - x.amount);
       if (!pays) continue;

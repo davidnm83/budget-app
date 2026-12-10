@@ -11,7 +11,10 @@ import { EmptyState } from '@/components/States';
 import { Tile } from '@/components/Tile';
 import { TransactionEditor } from '@/components/TransactionEditor';
 import { Button, Card, Chip, Fab } from '@/components/ui';
-import { forgetKnown } from '@/lib/known';
+import { Logo } from '@/components/Logo';
+import { PICTURE_HINT, pickPicture } from '@/lib/imageUpload';
+import { forgetKnown, knownMerchants } from '@/lib/known';
+import { customPicture, fillsCircle, merchantLogo, movePicture, savePicture, setPictureFill, useLogoVersion } from '@/lib/logos';
 import { fileOwed, loadOwed, loadPeople, personLines, personRecord, renamePerson, savePerson, suggestionsFor, type IouPerson, type Owed, type OwedLine, type Suggestion } from '@/lib/iou';
 import { PAGE_MAX, UNDER_BAR } from '@/lib/layout';
 import { usePullRefresh } from '@/lib/pullRefresh';
@@ -19,10 +22,13 @@ import { supabase } from '@/lib/supabase';
 import { useTheme, type Theme } from '@/lib/theme';
 import { toast } from '@/lib/toast';
 
+/** A person's picture is kept like a merchant's, under "person:<name>". */
+const picKey = (name: string) => `person:${name}`;
 const owesText = (b: number) => (Math.abs(b) < 0.01 ? 'settled' : b > 0 ? `owes you ${formatMoney(b)}` : `you owe ${formatMoney(-b)}`);
 
 export default function OwedPage() {
   const t = useTheme();
+  const lv = useLogoVersion();
   const params = useLocalSearchParams<{ person?: string }>();
   const [owed, setOwed] = useState<Owed[] | null>(null);
   const [people, setPeople] = useState<IouPerson[]>([]);
@@ -65,12 +71,15 @@ export default function OwedPage() {
         )}
         {[...active, ...settled].map((o) => (
           <Pressable key={o.person} onPress={() => setOpen(o.person)} style={({ hovered }: any) => hovered && { opacity: 0.8 }}>
-            <Card style={{ gap: 2 }}>
-              <View style={styles.between}>
-                <Text style={{ color: t.text, fontWeight: '600', flex: 1 }} numberOfLines={1}>{o.person}</Text>
-                <Text style={{ color: o.balance < -0.004 ? t.danger : Math.abs(o.balance) < 0.01 ? t.muted : t.text, fontVariant: ['tabular-nums'] }}>{owesText(o.balance)}</Text>
+            <Card style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <Logo uri={customPicture(picKey(o.person), lv)} name={o.person} size={36} />
+              <View style={{ flex: 1, gap: 2 }}>
+                <View style={styles.between}>
+                  <Text style={{ color: t.text, fontWeight: '600', flex: 1 }} numberOfLines={1}>{o.person}</Text>
+                  <Text style={{ color: o.balance < -0.004 ? t.danger : Math.abs(o.balance) < 0.01 ? t.muted : t.text, fontVariant: ['tabular-nums'] }}>{owesText(o.balance)}</Text>
+                </View>
+                <Text style={{ color: t.muted, fontSize: 12 }}>{o.count ? `${o.count} ${o.count === 1 ? 'line' : 'lines'} · last ${shortDate(o.last)} ${o.last.slice(0, 4)}` : 'No lines yet'}</Text>
               </View>
-              <Text style={{ color: t.muted, fontSize: 12 }}>{o.count ? `${o.count} ${o.count === 1 ? 'line' : 'lines'} · last ${shortDate(o.last)} ${o.last.slice(0, 4)}` : 'No lines yet'}</Text>
             </Card>
           </Pressable>
         ))}
@@ -119,6 +128,15 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
   const [error, setError] = useState('');
   const [again, setAgain] = useState(0);
   const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
+  const lv = useLogoVersion();
+  const [merchants, setMerchants] = useState<{ id: string; label: string; icon: React.ReactNode }[] | null>(null);
+  const pic = customPicture(picKey(name), lv);
+  // Merchants with a picture (yours or their site's), to use one for this person.
+  const openMerchants = async () => {
+    const names = await knownMerchants();
+    setMerchants(names.map((m) => ({ m, uri: merchantLogo(m, lv) })).filter((x) => !!x.uri).slice(0, 400)
+      .map((x) => ({ id: x.m, label: x.m, icon: <Logo uri={x.uri} name={x.m} size={24} /> })));
+  };
 
   useEffect(() => {
     let live = true;
@@ -141,7 +159,7 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
   const rename = () => run(async () => {
     const to = newName.trim();
     if (!to || to === name) return;
-    await renamePerson(name, to); forgetKnown(); onRenamed(to);
+    await renamePerson(name, to); await movePicture(picKey(name), picKey(to)).catch(() => {}); forgetKnown(); onRenamed(to);
   }, names.includes(newName.trim()) && newName.trim() !== name ? `Merged into ${newName.trim()}` : 'Renamed');
   const setMatches = (m: string[]) => run(async () => { await savePerson(person!, { matches: m }); reload(); });
   const add = (id: string) => run(async () => { await fileOwed(id, name); reload(); }, 'Added');
@@ -204,6 +222,21 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
         </View>
       </Field>
 
+      <Field t={t} label="Picture" hint={PICTURE_HINT}>
+        <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+          <Logo uri={pic} name={name} size={44} />
+          <Button kind="plain" title={pic ? 'Replace' : 'Upload'} style={{ flex: 1 }}
+            onPress={() => run(async () => { const img = await pickPicture(); if (img) await savePicture(picKey(name), img); })} />
+          <Button kind="plain" title="Merchant's" style={{ flex: 1 }} onPress={openMerchants} />
+          {!!pic && <Button kind="danger" title="Remove" onPress={() => run(() => savePicture(picKey(name), null))} />}
+        </View>
+        {!!pic && pic.startsWith('data:') && (
+          <Pressable onPress={() => run(() => setPictureFill(picKey(name), !fillsCircle(pic, lv)))} style={{ paddingTop: 6 }}>
+            <Text style={{ color: t.accent, fontSize: 13 }}>{fillsCircle(pic, lv) ? 'Fit it inside the circle' : 'Fill the circle'}</Text>
+          </Pressable>
+        )}
+      </Field>
+
       <Field t={t} label="Name" hint="Changes it on every line. Give it a name someone else already has and the two become one.">
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <TextInput value={newName} onChangeText={setNewName} style={[input, { flex: 1 }]} accessibilityLabel="Name" />
@@ -211,6 +244,8 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
         </View>
       </Field>
 
+      <SinglePicker visible={!!merchants} title="Use a merchant's picture" placeholder="Search merchants" items={merchants ?? []} selected={null}
+        onClose={() => setMerchants(null)} onPick={(m) => { setMerchants(null); const uri = merchantLogo(m, lv); if (uri) run(() => savePicture(picKey(name), uri)); }} />
       <SinglePicker visible={picking} title={`Add to ${name}`} placeholder="Search transactions" items={recent} selected={null}
         onClose={() => setPicking(false)} onPick={(id) => { setPicking(false); add(id); }} />
       {editing && (

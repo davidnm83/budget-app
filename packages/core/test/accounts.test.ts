@@ -241,3 +241,12 @@ describe('the regular balance from a statement\'s interest', () => {
     expect(leftOn(h.get('a'), '2026-08-31')).toBe(1590);
   });
 });
+
+describe('a payment without the word "payment"', () => {
+  it('counts when it is a transfer from your own account', () => {
+    const txns = [{ id: 'p', date: '2026-12-01', amount: 300, name: 'ONLINE BANKING TRANSFER', transfer: true }, { id: 'r', date: '2026-12-02', amount: 54, name: 'ONLINE MARKETPLACE' }];
+    const st = cardStatement(146, txns, '2026-11-16', 30, null);
+    expect(st.paidSince).toBe(300);
+    expect(st.spentThisCycle).toBe(-54);
+  });
+});
