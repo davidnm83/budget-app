@@ -198,3 +198,19 @@ describe('sharing card payments among balance transfers', () => {
     expect(transferProgress(transfers[0], 5000, '2026-08-31').remaining).toBe(1700);
   });
 });
+
+describe('a refund on a card', () => {
+  it('takes away from the cycle\'s spending, and doesn\'t pay the statement', () => {
+    const txns = [
+      { id: 'c', date: '2026-11-25', amount: -120, name: 'HARDWARE DEPOT' },
+      { id: 'r', date: '2026-11-28', amount: 54, name: 'ONLINE MARKETPLACE' },
+      { id: 'p', date: '2026-12-01', amount: 100, name: 'PAYMENT - THANK YOU' },
+    ];
+    // Owed 466 now: 500 on the statement + 120 − 54 − 100.
+    const st = cardStatement(466, txns, '2026-11-23', 30, null);
+    expect(st.statementOwed).toBe(500);
+    expect(st.paidSince).toBe(100);
+    expect(st.spentThisCycle).toBe(66);
+    expect(st.statementLeft).toBe(400);
+  });
+});

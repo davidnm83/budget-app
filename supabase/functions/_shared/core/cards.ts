@@ -114,8 +114,11 @@ export function cardStatement(owedNow: number, txns: { id?: string; date: IsoDat
   const statementOwed = stated == null ? worked
     : round2(Math.max(0, [stated, stated - held + onPlans.unlisted].sort((a, b) => Math.abs(a - worked) - Math.abs(b - worked))[0]));
   const real = after.filter((t) => !(t.id && moves.has(t.id)));
-  const paidSince = round2(real.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0));
-  const spentThisCycle = round2(real.filter((t) => t.amount < 0).reduce((s, t) => s - t.amount, 0));
+  // A credit is a payment when it says so (or has no text); any other (a refund, a return) takes away from this cycle's
+  // spending instead: banks don't count it toward the statement or its minimum.
+  const isPayment = (t: { amount: number; name?: string | null }) => t.amount > 0 && (!t.name || looksLikePayment(t.name));
+  const paidSince = round2(real.filter(isPayment).reduce((s, t) => s + t.amount, 0));
+  const spentThisCycle = round2(real.filter((t) => !isPayment(t)).reduce((s, t) => s - t.amount, 0));
   const statementLeft = round2(Math.max(0, statementOwed - paidSince));
   // The interest and fees on this statement count toward the minimum for banks that add them.
   const charges = rule.plusCharges ? round2(statementCharges(txns, prevClose, lastClose) + onPlans.fees) : 0;
