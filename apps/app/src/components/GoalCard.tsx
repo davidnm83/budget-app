@@ -19,7 +19,9 @@ export function GoalCard({ t, g, onPress, onMove, compact }: { t: Theme; g: Goal
     : g.kind === 'transfer' ? `${money0(g.current)} left of ${g.transfer_id ? 'the transfer' : 'the transfers'}${g.start_value > 0 ? ` (${money0(g.start_value)} to start)` : ''}`
     : `${money0(g.current)} still owed${g.start_value > 0 ? ` of ${money0(g.start_value)}` : ''}`;
   const pace = p.done ? (save ? 'Reached 🎉' : g.kind === 'transfer' ? 'Cleared 🎉' : 'Paid off 🎉')
-    : g.due ? `${shortDate(g.due)}${g.due.slice(0, 4) !== today().slice(0, 4) ? ` ${g.due.slice(0, 4)}` : ''} · ${p.onPace ? 'on pace' : `${money0(p.behind)} behind`}${p.perMonth != null ? ` · ${money0(p.perMonth)}/month to make it` : ''}`
+    : g.due ? `${shortDate(g.due)}${g.due.slice(0, 4) !== today().slice(0, 4) ? ` ${g.due.slice(0, 4)}` : ''} · ${g.paying != null
+      ? `${p.onPace ? 'on pace' : `${money0(p.behind)} short`} at your ${money0(g.paying)}/month`
+      : `${p.onPace ? 'on pace' : `${money0(p.behind)} behind`}${p.perMonth != null ? ` · ${money0(p.perMonth)}/month to make it` : ''}`}`
     : save ? `${money0(p.left)} to go` : 'No date set';
   return (
     <Pressable onPress={onPress} disabled={!onPress}>

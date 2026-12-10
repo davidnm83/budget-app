@@ -318,32 +318,26 @@ export interface TransferPlan {
   clears: { id: string; on: IsoDate | null; payments: number }[];
 }
 
-/**
- * What to pay on a card each month to clear its promo balance transfers in time, paid the way the card shares out a payment
- * (see transferLedger): each payment first covers the statement's interest, fees and instalments (`extraAt`), then the
- * minimum's own part (`core`) goes to the lowest rate (the transfer ending first), and the rest to the regular balance and then
- * the transfers, highest rate first (at the same rate, the one ending first). As steady as it can be: the least amount that,
- * paid every month, clears each transfer by its promo end; once an early deadline that needed more has passed, it can drop. Assumes no
- * new purchases on the card.
- */
-export function transferPlan(o: {
+type PlanInput = {
   transfers: { id: string; left: number; apr: number | null; promoEnd: IsoDate | null }[];
   regular: number; regularApr: number | null;
   /** Payment dates, oldest first (dueDatesUntil). */
   dueDates: IsoDate[];
   extraAt?: (due: IsoDate) => number;
   core: number;
-}): TransferPlan {
+};
+type PlanState = { left: Map<string, number>; reg: number; on: Map<string, IsoDate>; charges: number };
+
+/** Pays a card month by month the way it shares out a payment (see transferPlan). */
+function cardPayer(o: PlanInput) {
   const list = o.transfers.filter((t) => t.left > 0.004);
-  const countBefore = (end: IsoDate | null) => (end ? o.dueDates.filter((d) => d <= end).length : o.dueDates.length);
   const rate = (t: { apr: number | null }) => t.apr ?? 0;
   const ends = (t: { promoEnd: IsoDate | null }) => t.promoEnd ?? '9999-12-31';
   const low = [...list].sort((a, b) => rate(a) - rate(b) || ends(a).localeCompare(ends(b)));
   const high = [...list].sort((a, b) => rate(b) - rate(a) || ends(a).localeCompare(ends(b)));
-  type State = { left: Map<string, number>; reg: number; on: Map<string, IsoDate>; charges: number };
-  const copy = (x: State): State => ({ left: new Map(x.left), reg: x.reg, on: new Map(x.on), charges: x.charges });
-  const pay = (from: State, dates: IsoDate[], amount: number): State => {
-    const st = copy(from);
+  const start = (): PlanState => ({ left: new Map(list.map((t) => [t.id, t.left])), reg: Math.max(0, o.regular), on: new Map(), charges: 0 });
+  const pay = (from: PlanState, dates: IsoDate[], amount: number): PlanState => {
+    const st: PlanState = { left: new Map(from.left), reg: from.reg, on: new Map(from.on), charges: from.charges };
     const into = (order: typeof list, a: number, d: IsoDate) => {
       for (const t of order) {
         if (a <= 0.004) break;
@@ -365,9 +359,22 @@ export function transferPlan(o: {
     }
     return st;
   };
-  let state: State = { left: new Map(list.map((t) => [t.id, t.left])), reg: Math.max(0, o.regular), on: new Map(), charges: 0 };
+  return { list, start, pay, countBefore: (end: IsoDate | null) => (end ? o.dueDates.filter((d) => d <= end).length : o.dueDates.length) };
+}
+
+/**
+ * What to pay on a card each month to clear its promo balance transfers in time, paid the way the card shares out a payment
+ * (see transferLedger): each payment first covers the statement's interest, fees and instalments (`extraAt`), then the
+ * minimum's own part (`core`) goes to the lowest rate (the transfer ending first), and the rest to the regular balance and then
+ * the transfers, highest rate first (at the same rate, the one ending first). As steady as it can be: the least amount that,
+ * paid every month, clears each transfer by its promo end; once an early deadline that needed more has passed, it can drop. Assumes no
+ * new purchases on the card.
+ */
+export function transferPlan(o: PlanInput): TransferPlan {
+  const { list, start, pay, countBefore } = cardPayer(o);
+  let state = start();
   const clears = (on: Map<string, IsoDate>) => list.map((t) => ({ id: t.id, on: on.get(t.id) ?? null, payments: countBefore(t.promoEnd) }));
-  const average = (st: State) => (o.dueDates.length ? round2(st.charges / o.dueDates.length) : 0);
+  const average = (st: PlanState) => (o.dueDates.length ? round2(st.charges / o.dueDates.length) : 0);
   // Stretches: the due dates up to each promo end (an end with no due date of its own joins the stretch before it).
   const endsAt = [...new Set(list.filter((t) => t.promoEnd).map((t) => t.promoEnd!))].sort();
   const stretches: { until: IsoDate; dates: IsoDate[]; need: string[] }[] = [];
@@ -399,6 +406,29 @@ export function transferPlan(o: {
   // Fold steps within $5 of each other together (keeping the earlier, higher amount: it just clears a little early).
   const merged = steps.reduce<TransferPlan['steps']>((a, x) => { const l = a[a.length - 1]; if (l && l.perMonth - x.perMonth < 5) { l.until = x.until; l.payments += x.payments; } else a.push({ ...x }); return a; }, []);
   return { perMonth: merged[0]?.perMonth ?? null, steps: merged, charges: average(state), payments: used, clears: clears(state.on) };
+}
+
+/** At an amount you choose each month: when each transfer clears, and what would still be on it when its promo rate ends. */
+export interface TransferPace {
+  amount: number;
+  transfers: { id: string; on: IsoDate | null; leftAtEnd: number; interestAfter: number }[];
+  /** Every transfer clears before its promo ends. */
+  inTime: boolean;
+}
+export function transferPaceAt(o: PlanInput, amount: number, laterRate: number | null): TransferPace {
+  const { list, start, pay } = cardPayer(o);
+  const s0 = start();
+  // Past the last due date, keep paying the same, to see when the rest would go (two more years at most).
+  const extra: IsoDate[] = [];
+  const last = o.dueDates[o.dueDates.length - 1];
+  if (last) for (let i = 1; i <= 24; i++) { const d = new Date(Date.UTC(Number(last.slice(0, 4)), Number(last.slice(5, 7)) - 1 + i, Number(last.slice(8, 10)))); extra.push(d.toISOString().slice(0, 10)); }
+  const full = pay(s0, [...o.dueDates, ...extra], amount);
+  const out = list.map((t) => {
+    const before = t.promoEnd ? o.dueDates.filter((d) => d <= t.promoEnd!) : o.dueDates;
+    const atEnd = round2(pay(s0, before, amount).left.get(t.id) ?? 0);
+    return { id: t.id, on: full.on.get(t.id) ?? null, leftAtEnd: atEnd, interestAfter: laterRate ? round2((atEnd * laterRate) / 100 / 12) : 0 };
+  });
+  return { amount, transfers: out, inTime: out.every((x) => x.leftAtEnd <= 0.004) };
 }
 
 export interface TransferProgress {

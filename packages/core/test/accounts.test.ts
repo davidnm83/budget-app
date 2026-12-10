@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, dueDatesUntil, transferPlan, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
+import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, dueDatesUntil, transferPlan, transferPaceAt, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
 
 describe('loan payoff', () => {
   const txns = [
@@ -298,5 +298,21 @@ describe('one monthly payment for a card\'s transfers', () => {
     expect(sooner.steps[1].perMonth).toBeLessThan(sooner.steps[0].perMonth);
     expect(sooner.steps[0].payments + sooner.steps[1].payments).toBe(11);
     expect(plan.charges).toBeGreaterThanOrEqual(20);
+  });
+});
+
+describe('a monthly amount you choose for a card\'s transfers', () => {
+  const dueDates = dueDatesUntil('2026-12-10', 16, 13, '2027-10-19');
+  const o = { transfers: [{ id: 'jul', left: 957, apr: 0, promoEnd: '2027-07-16' }, { id: 'oct', left: 1449, apr: 0, promoEnd: '2027-10-19' }],
+    regular: 200, regularApr: 21.99, dueDates, extraAt: () => 20, core: 10 };
+  it('says what would be left when each promo ends', () => {
+    const short = transferPaceAt(o, 150, 21.99);
+    expect(short.inTime).toBe(false);
+    const oct = short.transfers.find((x) => x.id === 'oct')!;
+    expect(oct.leftAtEnd).toBeGreaterThan(0);
+    expect(oct.interestAfter).toBeCloseTo((oct.leftAtEnd * 21.99) / 1200, 2);
+    expect(oct.on! > '2027-10-19').toBe(true); // cleared later, at the regular rate
+    const plan = transferPlan(o);
+    expect(transferPaceAt(o, plan.perMonth!, 21.99).inTime).toBe(true);
   });
 });

@@ -11,7 +11,7 @@ import { DateField } from '@/components/DateField';
 import { Field, Sheet, useChanged } from '@/components/Forms';
 import { SinglePicker } from '@/components/Picker';
 import { Bar, Button, Card, Chip } from '@/components/ui';
-import { deleteTransfer, fileTransferPair, linkTransfers, saveTransfer, type CardTransfer } from '@/lib/balanceTransfers';
+import { deleteTransfer, fileTransferPair, linkTransfers, saveTransfer, setTransferPay, type CardTransfer } from '@/lib/balanceTransfers';
 import { today } from '@/lib/plan';
 import { supabase } from '@/lib/supabase';
 import type { Theme } from '@/lib/theme';
@@ -33,8 +33,16 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
     supabase.from('goals').select('id, name, account_id, transfer_id, target_date, start_date, start_value').eq('kind', 'transfer').is('closed_on', null)
       .then(({ data }) => setGoals((data ?? []) as any[]), () => setGoals([]));
   }, [transfers]);
+  const [editingPay, setEditingPay] = useState<string | null>(null);
+  const [payText, setPayText] = useState('');
+  const [payError, setPayError] = useState('');
   if (cards.length < 2 && !transfers.length) return null;
   const byCard = [...new Set(shown.map((x) => x.toAccountId))];
+  const savePay = async (id: string, clear = false) => {
+    const v = clear || !payText.trim() ? null : parseMoney(payText);
+    if (v != null && !(v > 0)) { setPayError('Enter an amount a month, like 400.'); return; }
+    try { await setTransferPay(id, v); setEditingPay(null); setPayError(''); onChanged(); } catch (e) { setPayError(e instanceof Error ? e.message : String(e)); }
+  };
   const ordinal = (n: number) => `${n}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'}`;
   return (
     <Card style={{ gap: 8 }}>
@@ -52,10 +60,30 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
         const goal = goals.find((g) => g.account_id === id && !g.transfer_id);
         const pace = goal ? goalProgress({ kind: 'transfer', target: 0, targetDate: goal.target_date, startDate: goal.start_date, startValue: Number(goal.start_value), current: left }, now) : null;
         const clearOn = new Map((plan?.clears ?? []).map((c) => [c.id, c]));
-        const ordered = [...mine].sort((a, b) => (clearOn.get(a.id)?.on ?? '9999').localeCompare(clearOn.get(b.id)?.on ?? '9999'));
+        const chosen = plan?.chosen ?? null;
+        // At your own amount the goal is on pace only if it clears everything in time (as on the Goals page).
+        const shortBy = chosen ? Math.round(chosen.transfers.reduce((s, c) => s + c.leftAtEnd, 0) * 100) / 100 : 0;
+        if (pace && chosen && pace.onPace != null) { pace.onPace = shortBy <= 0.004; pace.behind = shortBy; }
+        const at = new Map((chosen?.transfers ?? []).map((c) => [c.id, c]));
+        const when = (xid: string) => (chosen ? at.get(xid)?.on : clearOn.get(xid)?.on) ?? '9999';
+        const ordered = [...mine].sort((a, b) => when(a.id).localeCompare(when(b.id)));
+        const short = (chosen?.transfers ?? []).filter((c) => c.leftAtEnd > 0.004);
         return (
           <View key={id} style={{ gap: 6 }}>
-            {plan?.perMonth != null && (
+            {chosen && (
+              <View style={{ gap: 2, paddingTop: 4 }}>
+                <Text style={{ color: t.text, fontSize: 15 }}>
+                  {name(id)}: at your <Text style={{ fontWeight: '700' }}>{money0(chosen.amount)} a month</Text>{chosen.inTime ? ', every transfer clears in time' : ''}
+                </Text>
+                {!chosen.inTime && (
+                  <Text style={{ color: t.danger, fontSize: 13 }}>
+                    {short.map((c) => { const x = mine.find((y) => y.id === c.id)!; return `${name(x.fromAccountId)}: about ${money0(c.leftAtEnd)} left when its promo ends ${shortDate(x.promoEnd!)} (≈ ${money0(c.interestAfter)} a month in interest after)`; }).join('; ')}.
+                  </Text>
+                )}
+                {plan?.perMonth != null && <Text style={{ color: t.muted, fontSize: 12 }}>The app's steady amount to clear them all in time: {money0(plan.perMonth)} a month{plan.steps.length > 1 ? ` until ${shortDate(plan.steps[0].until)}, then ${plan.steps.slice(1).map((x) => money0(x.perMonth)).join(', then ')}` : ''}.</Text>}
+              </View>
+            )}
+            {!chosen && plan?.perMonth != null && (
               <View style={{ gap: 2, paddingTop: 4 }}>
                 <Text style={{ color: t.text, fontSize: 15 }}>
                   {name(id)}: <Text style={{ fontWeight: '700' }}>{money0(plan.perMonth)} a month</Text>{plan.steps.length > 1 ? ` until ${shortDate(plan.steps[0].until)}` : ''} clears {mine.length === 1 ? 'its transfer' : `all ${mine.length} transfers`} in time
@@ -70,6 +98,23 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
                 </Text>
               </View>
             )}
+            {plan && (editingPay === id ? (
+              <View style={{ gap: 4 }}>
+                <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                  <Text style={{ color: t.text }}>I'll pay</Text>
+                  <TextInput value={payText} onChangeText={setPayText} keyboardType="decimal-pad" placeholder={plan.perMonth != null ? String(plan.perMonth) : '0'} placeholderTextColor={t.muted}
+                    style={[styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card, width: 110 }]} accessibilityLabel="Monthly amount" autoFocus />
+                  <Text style={{ color: t.text }}>a month</Text>
+                  <Button title="Save" kind="plain" onPress={() => savePay(id)} />
+                </View>
+                {!!payError && <Text style={{ color: t.danger, fontSize: 12 }}>{payError}</Text>}
+                {chosen && <Pressable onPress={() => savePay(id, true)}><Text style={{ color: t.accent, fontSize: 13 }}>Use the app's amount instead</Text></Pressable>}
+              </View>
+            ) : (
+              <Pressable onPress={() => { setEditingPay(id); setPayText(chosen ? String(chosen.amount) : ''); setPayError(''); }} hitSlop={6}>
+                <Text style={{ color: t.accent, fontSize: 13, fontWeight: '600' }}>{chosen ? 'Change your monthly amount' : 'Set your own monthly amount'}</Text>
+              </Pressable>
+            ))}
             {!!r && (
               <Text style={{ color: t.muted, fontSize: 12 }}>
                 About <Text style={{ color: t.text, fontWeight: '600' }}>{formatMoney(r.now)}</Text> on purchases at the regular rate now
@@ -79,11 +124,11 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
             {goal && pace && (
               <Pressable onPress={() => router.navigate('/goals')} hitSlop={6}>
                 <Text style={{ color: pace.onPace === false ? t.series2 : t.accent, fontSize: 13, fontWeight: '600' }}>
-                  Goal: {goal.name} · {Math.round(pace.share * 100)}%{pace.onPace == null ? '' : pace.onPace ? ' · on pace' : ` · ${money0(pace.behind)} behind`}
+                  Goal: {goal.name} · {Math.round(pace.share * 100)}%{pace.onPace == null ? '' : pace.onPace ? ' · on pace' : ` · ${money0(pace.behind)} ${chosen ? 'short' : 'behind'}`}
                 </Text>
               </Pressable>
             )}
-            {ordered.map((x) => <TransferRow key={x.id} t={t} x={x} owed={owed(id)} name={name} now={now} clear={clearOn.get(x.id)} onPress={() => setForm(x)} />)}
+            {ordered.map((x) => <TransferRow key={x.id} t={t} x={x} owed={owed(id)} name={name} now={now} clear={chosen ? { on: at.get(x.id)?.on ?? null, payments: 0, short: at.get(x.id)?.leftAtEnd ?? 0 } : clearOn.get(x.id)} onPress={() => setForm(x)} />)}
           </View>
         );
       })}
@@ -92,7 +137,7 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
   );
 }
 
-function TransferRow({ t, x, owed, name, now, clear, onPress }: { t: Theme; x: CardTransfer; owed: number; name: (id: string) => string; now: string; clear?: { on: string | null; payments: number }; onPress: () => void }) {
+function TransferRow({ t, x, owed, name, now, clear, onPress }: { t: Theme; x: CardTransfer; owed: number; name: (id: string) => string; now: string; clear?: { on: string | null; payments: number; short?: number }; onPress: () => void }) {
         const g = transferProgress(x, owed, now);
         const total = x.amount + x.fee;
         return (
@@ -102,9 +147,10 @@ function TransferRow({ t, x, owed, name, now, clear, onPress }: { t: Theme; x: C
               <Text style={{ color: t.text, fontVariant: ['tabular-nums'] }}>{formatMoney(g.remaining)} <Text style={{ color: t.muted }}>left of {formatMoney(total)}</Text></Text>
             </View>
             <Bar value={total - g.remaining} max={total} color={g.ended && g.remaining > 0 ? t.danger : t.accent} height={6} />
-            <Text style={{ color: g.ended && g.remaining > 0 ? t.danger : t.muted, fontSize: 12 }}>
+            <Text style={{ color: (g.ended && g.remaining > 0) || (clear?.short ?? 0) > 0.004 ? t.danger : t.muted, fontSize: 12 }}>
               {shortDate(x.date)} {x.date.slice(0, 4)}{x.promoApr != null ? ` · ${x.promoApr}%` : ''}{x.promoEnd ? ` until ${shortDate(x.promoEnd)} ${x.promoEnd.slice(0, 4)}` : ''}
               {g.remaining < 1 ? ' · cleared 🎉' : g.ended ? ' · the promo rate has ended'
+                : clear?.short && clear.short > 0.004 ? ` · about ${money0(clear.short)} left when its promo ends${clear.on ? `; paid off ${shortDate(clear.on)} ${clear.on.slice(0, 4)}` : ''}`
                 : clear?.on ? ` · paid off ${shortDate(clear.on)} ${clear.on.slice(0, 4)} at that pace` : g.perMonth ? ` · ${money0(g.perMonth)} a month clears it in time` : ''}
               {(!x.outTxnId || !x.inTxnId) ? ' · waiting for its transactions' : ''}
             </Text>

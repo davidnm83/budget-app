@@ -22,6 +22,8 @@ export interface Goal extends GoalRow {
   /** A 'transfer' goal's transfer. */
   transfer: CardTransfer | null;
   progress: GoalProgress;
+  /** A card's transfers goal: the monthly amount you chose for the card (Balance transfers), if any. */
+  paying?: number | null;
   entries: GoalEntry[];
 }
 
@@ -59,13 +61,21 @@ export async function loadGoals(): Promise<{ goals: Goal[]; accounts: Account[];
     const progress = goalProgress({ kind: row.kind, target: row.target, targetDate: due, startDate, startValue, current }, now);
     // A card's transfers: the one monthly payment that clears them all in time (transferPlan), the same figure as the Balance transfers card.
     // One transfer: what's left over the payments due before its promo ends.
+    let paying: number | null = null;
     if (row.kind === 'transfer' && !progress.done) {
       const plan = (transfer ?? onCard[0])?.plan;
       if (!transfer && plan?.perMonth != null) progress.perMonth = plan.perMonth;
+      // At the amount you chose for the card: that's the monthly figure, and it's on pace only if everything clears in time
+      // (behind by what would be left when the promos end).
+      if (!transfer && plan?.chosen) {
+        progress.perMonth = paying = plan.chosen.amount;
+        const short = round2(plan.chosen.transfers.reduce((x, c) => x + c.leftAtEnd, 0));
+        progress.onPace = short <= 0.004; progress.behind = short;
+      }
       const n = transfer ? plan?.clears.find((c) => c.id === transfer.id)?.payments : null;
       if (transfer && n) progress.perMonth = round2(current / n);
     }
-    return { ...row, current, due, account, transfer, progress, entries: mine };
+    return { ...row, current, due, account, transfer, progress, paying, entries: mine };
   });
   return { goals, accounts, transfers };
 }
