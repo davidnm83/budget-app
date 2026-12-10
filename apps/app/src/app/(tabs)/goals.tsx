@@ -12,7 +12,7 @@ import { GoalCard } from '@/components/GoalCard';
 import { Bar, Button, Card, Chip, Fab, Segmented } from '@/components/ui';
 import { useFocusLoad } from '@/lib/focusLoad';
 import { PageBoard } from '@/components/PageBoard';
-import { loadTransfers, type CardTransfer } from '@/lib/balanceTransfers';
+import { loadTransfers, setTransferPay, type CardTransfer } from '@/lib/balanceTransfers';
 import { addGoalEntry, loadGoals, owedOn, type Goal } from '@/lib/goals';
 import { PAGE_MAX, UNDER_BAR } from '@/lib/layout';
 import { today } from '@/lib/plan';
@@ -117,7 +117,12 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
   const [accountId, setAccountId] = useState<string | null>(initial.account_id ?? null);
   const [refills, setRefills] = useState(!!initial.refills);
   const [error, setError] = useState('');
-  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId]);
+  // All of a card's transfers: the monthly amount you'll pay (accounts.transfer_pay), the same setting as on the Balance transfers card.
+  const cardId = transferId?.startsWith('card:') ? transferId.slice(5) : null;
+  const cardPlan = cardId ? (transfers ?? []).find((x) => x.toAccountId === cardId && x.plan)?.plan : undefined;
+  const [pay, setPay] = useState<string | null>(null);
+  const payText = pay ?? (cardPlan?.chosen ? String(cardPlan.chosen.amount) : '');
+  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId, pay]);
   const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
   const visible = accounts.filter((a) => !a.is_hidden);
   const savings = visible.filter((a) => a.type === 'depository' || a.type === 'investment');
@@ -145,6 +150,11 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
         if (!all.length) { setError('That card has no open balance transfers.'); return; }
         row = { kind, name: name.trim() || `${accounts.find((a) => a.id === card)?.name ?? 'Card'} transfers cleared`, icon: icon || null, target: 0, target_date: d, account_id: card, transfer_id: null, refills: false,
           start_value: all.reduce((x, y) => x + y.amount + y.fee, 0) };
+        if (pay != null) {
+          const v = pay.trim() ? parseMoney(pay) : null;
+          if (v != null && !(v > 0)) { setError('Enter what you’ll pay a month, like 400, or leave it empty for the app’s amount.'); return; }
+          try { await setTransferPay(card, v); } catch (e) { setError(e instanceof Error ? e.message : String(e)); return; }
+        }
         const { error } = exists ? await supabase.from('goals').update(row).eq('id', initial.id!) : await supabase.from('goals').insert({ ...row, start_date: today() });
         if (error) setError(error.message); else { toast('Saved'); onSaved(); onClose(); }
         return;
@@ -224,6 +234,13 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
           <Field t={t} label="Cleared by" hint="When its promo rate ends; anything left after that is charged the card's usual rate.">
             <DateField value={date} onChange={setDate} />
           </Field>
+          {cardId && (
+            <Field t={t} label="I'll pay a month (optional)"
+              hint={`${cardPlan?.perMonth != null ? `The app's steady amount to clear them all in time: ${money0(cardPlan.perMonth)} a month${cardPlan.steps?.length > 1 ? ' to start' : ''}. ` : ''}Leave empty to go by the app's amount. The same setting as on the Balance transfers card; the goal's pace follows it.`}>
+              <TextInput value={payText} onChangeText={setPay} keyboardType="decimal-pad" placeholder={cardPlan?.perMonth != null ? String(Math.round(cardPlan.perMonth)) : 'e.g. 400'}
+                placeholderTextColor={t.muted} style={input} />
+            </Field>
+          )}
         </>
       ) : (
         <>
