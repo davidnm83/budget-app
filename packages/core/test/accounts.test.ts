@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
+import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, dueDatesUntil, transferPlan, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
 
 describe('loan payoff', () => {
   const txns = [
@@ -248,5 +248,40 @@ describe('a payment without the word "payment"', () => {
     const st = cardStatement(146, txns, '2026-11-16', 30, null);
     expect(st.paidSince).toBe(300);
     expect(st.spentThisCycle).toBe(-54);
+  });
+});
+
+describe('one monthly payment for a card\'s transfers', () => {
+  it('counts the due dates before each promo ends', () => {
+    // Due the 13th; Dec 10 to Oct 19 2027: Dec 13 … Oct 13 = 11 payments.
+    expect(dueDatesUntil('2026-12-10', 16, 13, '2027-10-19')).toHaveLength(11);
+    expect(dueDatesUntil('2026-12-10', 16, 13, '2027-10-19')[0]).toBe('2026-12-13');
+  });
+
+  it('finds the payment that clears every transfer in time, paid the way the card shares it out', () => {
+    const dueDates = dueDatesUntil('2026-12-10', 16, 13, '2027-10-19');
+    const plan = transferPlan({
+      transfers: [
+        { id: 'early', left: 900, apr: 0, promoEnd: '2027-07-16' },
+        { id: 'late', left: 1100, apr: 0, promoEnd: '2027-10-19' },
+      ],
+      regular: 200, regularApr: 21.99, dueDates, extraAt: () => 20, core: 10,
+    });
+    // Until July: the regular 200 and the first transfer's 900 over its 8 payments (plus the charges); then what's left over 3.
+    expect(plan.perMonth).toBeGreaterThanOrEqual(Math.ceil(1100 / 8));
+    expect(plan.steps.map((x) => x.until)).toEqual(['2027-07-16', '2027-10-19']);
+    expect(plan.clears.find((c) => c.id === 'early')!.on! <= '2027-07-16').toBe(true);
+    expect(plan.clears.find((c) => c.id === 'late')!.on! <= '2027-10-19').toBe(true);
+    expect(plan.clears.find((c) => c.id === 'early')!.payments).toBe(8);
+    // Fewer payments to do it in: more each month.
+    const sooner = transferPlan({ transfers: [{ id: 'early', left: 900, apr: 0, promoEnd: '2027-04-16' }, { id: 'late', left: 1100, apr: 0, promoEnd: '2027-10-19' }],
+      regular: 200, regularApr: 21.99, dueDates, extraAt: () => 20, core: 10 });
+    expect(sooner.perMonth!).toBeGreaterThan(plan.perMonth!);
+    // In steps: more until the April end, then less for the rest.
+    expect(sooner.steps.length).toBe(2);
+    expect(sooner.steps[0].until).toBe('2027-04-16');
+    expect(sooner.steps[1].perMonth).toBeLessThan(sooner.steps[0].perMonth);
+    expect(sooner.steps[0].payments + sooner.steps[1].payments).toBe(11);
+    expect(plan.charges).toBeGreaterThanOrEqual(20);
   });
 });

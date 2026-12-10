@@ -292,6 +292,106 @@ export function statementInterest(txns: { id?: string; date: IsoDate; amount: nu
     .reduce((s, t) => s - t.amount, 0));
 }
 
+/** A card's payment due dates from today (the next one on or after it) up to and including `until`. */
+export function dueDatesUntil(today: IsoDate, statementDay: number, dueDay: number, until: IsoDate, mondays = false): IsoDate[] {
+  const out: IsoDate[] = [];
+  let c = cardCycle(today, statementDay, dueDay, mondays);
+  for (let i = 0; i < 120; i++) {
+    if (c.due > until) break;
+    if (c.due >= today && !out.includes(c.due)) out.push(c.due);
+    c = cardCycle(c.nextClose, statementDay, dueDay, mondays);
+  }
+  return out;
+}
+
+export interface TransferPlan {
+  /** What to pay each month now (the first step); null when no transfer has an end date or it can't be done. */
+  perMonth: number | null;
+  /** The payment for each stretch, up to each promo end: the least each month that clears the transfers ending by then, leaving the rest for later. */
+  steps: { until: IsoDate; perMonth: number; payments: number }[];
+  /** Of each payment, about what goes to interest, fees and instalments (on average). */
+  charges: number;
+  /** Payments until the last promo ends. */
+  payments: number;
+  /** Each transfer: the payment that clears it at that pace, and how many payments there are before its promo ends. */
+  clears: { id: string; on: IsoDate | null; payments: number }[];
+}
+
+/**
+ * What to pay on a card each month to clear its promo balance transfers in time, paid the way the card shares out a payment
+ * (see transferLedger): each payment first covers the statement's interest, fees and instalments (`extraAt`), then the
+ * minimum's own part (`core`) goes to the lowest rate (the transfer ending first), and the rest to the regular balance and then
+ * the transfers, highest rate first (at the same rate, the one ending first). In steps: up to the first promo end, the least
+ * that clears what ends then; from there, the least for the next; and so on. Assumes no new purchases on the card.
+ */
+export function transferPlan(o: {
+  transfers: { id: string; left: number; apr: number | null; promoEnd: IsoDate | null }[];
+  regular: number; regularApr: number | null;
+  /** Payment dates, oldest first (dueDatesUntil). */
+  dueDates: IsoDate[];
+  extraAt?: (due: IsoDate) => number;
+  core: number;
+}): TransferPlan {
+  const list = o.transfers.filter((t) => t.left > 0.004);
+  const countBefore = (end: IsoDate | null) => (end ? o.dueDates.filter((d) => d <= end).length : o.dueDates.length);
+  const rate = (t: { apr: number | null }) => t.apr ?? 0;
+  const ends = (t: { promoEnd: IsoDate | null }) => t.promoEnd ?? '9999-12-31';
+  const low = [...list].sort((a, b) => rate(a) - rate(b) || ends(a).localeCompare(ends(b)));
+  const high = [...list].sort((a, b) => rate(b) - rate(a) || ends(a).localeCompare(ends(b)));
+  type State = { left: Map<string, number>; reg: number; on: Map<string, IsoDate>; charges: number };
+  const copy = (x: State): State => ({ left: new Map(x.left), reg: x.reg, on: new Map(x.on), charges: x.charges });
+  const pay = (from: State, dates: IsoDate[], amount: number): State => {
+    const st = copy(from);
+    const into = (order: typeof list, a: number, d: IsoDate) => {
+      for (const t of order) {
+        if (a <= 0.004) break;
+        const has = st.left.get(t.id)!; if (has <= 0.004) continue;
+        const take = Math.min(has, a); st.left.set(t.id, round2(has - take)); a = round2(a - take);
+        if (has - take <= 0.004 && !st.on.has(t.id)) st.on.set(t.id, d);
+      }
+      return a;
+    };
+    for (const d of dates) {
+      const due = round2((o.extraAt ? o.extraAt(d) : 0) + (o.regularApr ? (st.reg * o.regularApr) / 100 / 12 : 0));
+      st.charges += due;
+      let p = amount - due;
+      if (p <= 0) { st.reg = round2(st.reg - p); continue; } // short of the charges: what's unpaid joins the regular balance
+      const c = Math.min(p, o.core); p -= c;
+      p += into(low, c, d);
+      const r = Math.min(p, st.reg); st.reg = round2(st.reg - r); p -= r;
+      into(high, p, d);
+    }
+    return st;
+  };
+  let state: State = { left: new Map(list.map((t) => [t.id, t.left])), reg: Math.max(0, o.regular), on: new Map(), charges: 0 };
+  const clears = (on: Map<string, IsoDate>) => list.map((t) => ({ id: t.id, on: on.get(t.id) ?? null, payments: countBefore(t.promoEnd) }));
+  const average = (st: State) => (o.dueDates.length ? round2(st.charges / o.dueDates.length) : 0);
+  // Stretches: the due dates up to each promo end (an end with no due date of its own joins the stretch before it).
+  const endsAt = [...new Set(list.filter((t) => t.promoEnd).map((t) => t.promoEnd!))].sort();
+  const stretches: { until: IsoDate; dates: IsoDate[]; need: string[] }[] = [];
+  let used = 0;
+  for (const e of endsAt) {
+    const dates = o.dueDates.slice(used).filter((d) => d <= e);
+    const need = list.filter((t) => t.promoEnd === e).map((t) => t.id);
+    if (dates.length) { stretches.push({ until: e, dates, need }); used += dates.length; }
+    else if (stretches.length) { stretches[stretches.length - 1].need.push(...need); stretches[stretches.length - 1].until = e; }
+    else return { perMonth: null, steps: [], charges: 0, payments: o.dueDates.length, clears: clears(new Map()) };
+  }
+  if (!stretches.length) return { perMonth: null, steps: [], charges: average(pay(state, o.dueDates, 0)), payments: o.dueDates.length, clears: clears(new Map()) };
+  const steps: TransferPlan['steps'] = [];
+  for (const s of stretches) {
+    const ok = (st: State) => s.need.every((id) => (st.left.get(id) ?? 0) <= 0.004);
+    let lo = 0, hi = Math.ceil([...state.left.values()].reduce((a, b) => a + b, 0) + state.reg + 10_000);
+    if (!ok(pay(state, s.dates, hi))) return { perMonth: null, steps, charges: 0, payments: o.dueDates.length, clears: clears(state.on) };
+    while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (ok(pay(state, s.dates, mid))) hi = mid; else lo = mid + 1; }
+    state = pay(state, s.dates, hi);
+    steps.push({ until: s.until, perMonth: hi, payments: s.dates.length });
+  }
+  // Fold steps of the same amount together.
+  const merged = steps.reduce<TransferPlan['steps']>((a, x) => { const l = a[a.length - 1]; if (l && l.perMonth === x.perMonth) { l.until = x.until; l.payments += x.payments; } else a.push({ ...x }); return a; }, []);
+  return { perMonth: merged[0]?.perMonth ?? null, steps: merged, charges: average(state), payments: used, clears: clears(state.on) };
+}
+
 export interface TransferProgress {
   /** Still on the new card from it: what that card owes, up to the amount moved and its fee. */
   remaining: number;

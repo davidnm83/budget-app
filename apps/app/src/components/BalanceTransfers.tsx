@@ -2,7 +2,8 @@
 // what a month clears it before the promo rate ends. Added as it happens (its transactions are linked
 // when the banks list them) or after the fact (pick the transactions).
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { addDays, findTransferTxns, formatMoney, parseMoney, shortDate, toIsoDate, transferProgress } from '@budget-app/core';
+import { addDays, findTransferTxns, formatMoney, goalProgress, parseMoney, shortDate, toIsoDate, transferProgress } from '@budget-app/core';
+import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useConfirm } from '@/components/Confirm';
@@ -26,7 +27,15 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
   const name = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'A card';
   const owed = (id: string) => { const a = accounts.find((x) => x.id === id); return a ? Math.max(0, -signedBalance(a)) : 0; };
   const shown = transfers.filter((x) => !x.closedOn);
+  // A goal to clear a card's transfers: shown here as a link, its pace from the same figures.
+  const [goals, setGoals] = useState<any[]>([]);
+  useEffect(() => {
+    supabase.from('goals').select('id, name, account_id, transfer_id, target_date, start_date, start_value').eq('kind', 'transfer').is('closed_on', null)
+      .then(({ data }) => setGoals((data ?? []) as any[]), () => setGoals([]));
+  }, [transfers]);
   if (cards.length < 2 && !transfers.length) return null;
+  const byCard = [...new Set(shown.map((x) => x.toAccountId))];
+  const ordinal = (n: number) => `${n}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'}`;
   return (
     <Card style={{ gap: 8 }}>
       <View style={styles.between}>
@@ -35,21 +44,59 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
       </View>
       {!!shown.length && <Text style={{ color: t.muted, fontSize: 12 }}>What's left follows how most Canadian cards share out a payment: the minimum's interest and fees first, the rest of the minimum to the lowest rate, and anything above it to the highest rate (the card's own balance), then the transfers. Each statement's purchase interest (with the card's rate) tells about how much of the balance is at the regular rate; the transfers hold the rest. An estimate; enter a statement's figure on a transfer to correct it.</Text>}
       {!shown.length && <Text style={{ color: t.muted, fontSize: 13 }}>Moving a balance to another card, usually at a low rate for a while? Add it as it happens or afterwards, and see what a month clears it before the rate goes up.</Text>}
-      {[...new Set(shown.map((x) => x.toAccountId))].map((id) => {
-        const r = shown.find((x) => x.toAccountId === id && x.regular)?.regular;
-        if (!r) return null;
+      {byCard.map((id) => {
+        const mine = shown.filter((x) => x.toAccountId === id);
+        const r = mine.find((x) => x.regular)?.regular;
+        const plan = mine.find((x) => x.plan)?.plan;
+        const left = mine.reduce((s, x) => s + transferProgress(x, owed(id), now).remaining, 0);
+        const goal = goals.find((g) => g.account_id === id && !g.transfer_id);
+        const pace = goal ? goalProgress({ kind: 'transfer', target: 0, targetDate: goal.target_date, startDate: goal.start_date, startValue: Number(goal.start_value), current: left }, now) : null;
+        const clearOn = new Map((plan?.clears ?? []).map((c) => [c.id, c]));
+        const ordered = [...mine].sort((a, b) => (clearOn.get(a.id)?.on ?? '9999').localeCompare(clearOn.get(b.id)?.on ?? '9999'));
         return (
-          <Text key={`r${id}`} style={{ color: t.muted, fontSize: 12 }}>
-            {name(id)}: about <Text style={{ color: t.text, fontWeight: '600' }}>{formatMoney(r.now)}</Text> on purchases at the regular rate now
-            {r.close ? ` (from the ${formatMoney(r.interest)} interest on the ${shortDate(r.close)} statement: about ${money0(r.atClose ?? 0)} carried then)` : ' (no statement interest to go by yet)'}.
-          </Text>
+          <View key={id} style={{ gap: 6 }}>
+            {plan?.perMonth != null && (
+              <View style={{ gap: 2, paddingTop: 4 }}>
+                <Text style={{ color: t.text, fontSize: 15 }}>
+                  {name(id)}: <Text style={{ fontWeight: '700' }}>{money0(plan.perMonth)} a month</Text>{plan.steps.length > 1 ? ` until ${shortDate(plan.steps[0].until)}` : ''} clears {mine.length === 1 ? 'its transfer' : `all ${mine.length} transfers`} in time
+                </Text>
+                {plan.steps.length > 1 && (
+                  <Text style={{ color: t.text, fontSize: 13 }}>
+                    {plan.steps.slice(1).map((x, i) => `then ${money0(x.perMonth)} a month until ${shortDate(x.until)} ${x.until.slice(0, 4)}`).join(', ')}
+                  </Text>
+                )}
+                <Text style={{ color: t.muted, fontSize: 12 }}>
+                  {plan.payments} payments, due the {ordinal(plan.dueDay)}{plan.charges >= 1 ? `; about ${money0(plan.charges)} of each goes to interest, fees and plan instalments` : ''}. The card pays them off in the order below; no new purchases on it.
+                </Text>
+              </View>
+            )}
+            {!!r && (
+              <Text style={{ color: t.muted, fontSize: 12 }}>
+                About <Text style={{ color: t.text, fontWeight: '600' }}>{formatMoney(r.now)}</Text> on purchases at the regular rate now
+                {r.close ? ` (from the ${formatMoney(r.interest)} interest on the ${shortDate(r.close)} statement: about ${money0(r.atClose ?? 0)} carried then)` : ' (no statement interest to go by yet)'}.
+              </Text>
+            )}
+            {goal && pace && (
+              <Pressable onPress={() => router.navigate('/goals')} hitSlop={6}>
+                <Text style={{ color: pace.onPace === false ? t.series2 : t.accent, fontSize: 13, fontWeight: '600' }}>
+                  Goal: {goal.name} · {Math.round(pace.share * 100)}%{pace.onPace == null ? '' : pace.onPace ? ' · on pace' : ` · ${money0(pace.behind)} behind`}
+                </Text>
+              </Pressable>
+            )}
+            {ordered.map((x) => <TransferRow key={x.id} t={t} x={x} owed={owed(id)} name={name} now={now} clear={clearOn.get(x.id)} onPress={() => setForm(x)} />)}
+          </View>
         );
       })}
-      {shown.map((x) => {
-        const g = transferProgress(x, owed(x.toAccountId), now);
+      {form && <TransferForm t={t} initial={form === 'new' ? null : form} cards={cards} onClose={() => setForm(null)} onSaved={onChanged} />}
+    </Card>
+  );
+}
+
+function TransferRow({ t, x, owed, name, now, clear, onPress }: { t: Theme; x: CardTransfer; owed: number; name: (id: string) => string; now: string; clear?: { on: string | null; payments: number }; onPress: () => void }) {
+        const g = transferProgress(x, owed, now);
         const total = x.amount + x.fee;
         return (
-          <Pressable key={x.id} onPress={() => setForm(x)} style={({ pressed, hovered }: any) => [{ gap: 4, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: t.line }, (pressed || hovered) && { opacity: 0.75 }]}>
+          <Pressable onPress={onPress} style={({ pressed, hovered }: any) => [{ gap: 4, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: t.line }, (pressed || hovered) && { opacity: 0.75 }]}>
             <View style={styles.between}>
               <Text style={{ color: t.text, fontWeight: '600', flex: 1 }} numberOfLines={2}>{name(x.fromAccountId)} → {name(x.toAccountId)}</Text>
               <Text style={{ color: t.text, fontVariant: ['tabular-nums'] }}>{formatMoney(g.remaining)} <Text style={{ color: t.muted }}>left of {formatMoney(total)}</Text></Text>
@@ -57,15 +104,12 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
             <Bar value={total - g.remaining} max={total} color={g.ended && g.remaining > 0 ? t.danger : t.accent} height={6} />
             <Text style={{ color: g.ended && g.remaining > 0 ? t.danger : t.muted, fontSize: 12 }}>
               {shortDate(x.date)} {x.date.slice(0, 4)}{x.promoApr != null ? ` · ${x.promoApr}%` : ''}{x.promoEnd ? ` until ${shortDate(x.promoEnd)} ${x.promoEnd.slice(0, 4)}` : ''}
-              {g.remaining < 1 ? ' · cleared 🎉' : g.ended ? ' · the promo rate has ended' : g.perMonth ? ` · ${money0(g.perMonth)} a month clears it in time` : ''}
+              {g.remaining < 1 ? ' · cleared 🎉' : g.ended ? ' · the promo rate has ended'
+                : clear?.on ? ` · paid off ${shortDate(clear.on)} ${clear.on.slice(0, 4)} at that pace` : g.perMonth ? ` · ${money0(g.perMonth)} a month clears it in time` : ''}
               {(!x.outTxnId || !x.inTxnId) ? ' · waiting for its transactions' : ''}
             </Text>
           </Pressable>
         );
-      })}
-      {form && <TransferForm t={t} initial={form === 'new' ? null : form} cards={cards} onClose={() => setForm(null)} onSaved={onChanged} />}
-    </Card>
-  );
 }
 
 interface Pick { id: string; date: string; amount: number; display_name: string; account_id: string }

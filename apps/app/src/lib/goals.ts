@@ -1,6 +1,6 @@
 // Goals (GOAL-1): loads goals with what each one counts (an account's balance, money marked for it,
 // or what's still owed on a loan or card) and works out progress with @budget-app/core.
-import { goalProgress, nextRefillDate, transferProgress, type GoalKind, type GoalProgress } from '@budget-app/core';
+import { goalProgress, nextRefillDate, round2, transferProgress, type GoalKind, type GoalProgress } from '@budget-app/core';
 import { loadTransfers, type CardTransfer } from './balanceTransfers';
 import { loadAccounts, today } from './plan';
 import { supabase } from './supabase';
@@ -45,8 +45,11 @@ export async function loadGoals(): Promise<{ goals: Goal[]; accounts: Account[];
     const mine = entries.filter((x) => x.goal_id === row.id);
     const marked = mine.reduce((s, x) => s + x.amount, 0);
     const transfer = transfers.find((x) => x.id === row.transfer_id) ?? null;
+    // A card's transfers (no transfer_id): all of them still open on it.
+    const onCard = row.kind === 'transfer' && !row.transfer_id ? transfers.filter((x) => x.toAccountId === row.account_id && !x.closedOn) : [];
+    const leftOf = (x: CardTransfer) => transferProgress(x, account ? owedOn(account) : Infinity, now).remaining;
     // A transfer: what's left of it, as the card's payments were shared out (see transferLedger).
-    const current = row.kind === 'transfer' ? (transfer ? transferProgress(transfer, account ? owedOn(account) : Infinity, now).remaining : 0)
+    const current = row.kind === 'transfer' ? (transfer ? leftOf(transfer) : round2(onCard.reduce((s, x) => s + leftOf(x), 0)))
       : row.kind === 'payoff' ? (account ? owedOn(account) : row.start_value) : account ? signedBalance(account) : marked;
     // A yearly fund measures its pace over the year leading to its next date, from empty.
     const due = row.target_date && row.refills ? nextRefillDate(row.target_date, now) : row.target_date;
@@ -54,6 +57,14 @@ export async function loadGoals(): Promise<{ goals: Goal[]; accounts: Account[];
     const startDate = rolled ? `${Number(due!.slice(0, 4)) - 1}${due!.slice(4)}` : row.start_date;
     const startValue = rolled ? 0 : row.start_value;
     const progress = goalProgress({ kind: row.kind, target: row.target, targetDate: due, startDate, startValue, current }, now);
+    // A card's transfers: the one monthly payment that clears them all in time (transferPlan), the same figure as the Balance transfers card.
+    // One transfer: what's left over the payments due before its promo ends.
+    if (row.kind === 'transfer' && !progress.done) {
+      const plan = (transfer ?? onCard[0])?.plan;
+      if (!transfer && plan?.perMonth != null) progress.perMonth = plan.perMonth;
+      const n = transfer ? plan?.clears.find((c) => c.id === transfer.id)?.payments : null;
+      if (transfer && n) progress.perMonth = round2(current / n);
+    }
     return { ...row, current, due, account, transfer, progress, entries: mine };
   });
   return { goals, accounts, transfers };

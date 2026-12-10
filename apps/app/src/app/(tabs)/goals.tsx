@@ -106,7 +106,8 @@ function MoneySheet({ goal, dir, onClose, onSaved }: { goal: Goal; dir: 1 | -1; 
 function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<Goal>; accounts: Account[]; onClose: () => void; onSaved: () => void }) {
   const t = useTheme();
   const [kind, setKind] = useState<'save' | 'payoff' | 'transfer'>(initial.kind ?? 'save');
-  const [transferId, setTransferId] = useState<string | null>(initial.transfer_id ?? null);
+  // A transfer's id, or "card:<id>" for all of a card's transfers.
+  const [transferId, setTransferId] = useState<string | null>(initial.transfer_id ?? (initial.kind === 'transfer' && initial.account_id ? `card:${initial.account_id}` : null));
   const [transfers, setTransfers] = useState<CardTransfer[] | null>(null);
   useEffect(() => { if (kind === 'transfer' && !transfers) loadTransfers().then(setTransfers).catch(() => setTransfers([])); }, [kind, transfers]);
   const [name, setName] = useState(initial.name ?? '');
@@ -137,6 +138,17 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
       const startValue = acct && (!exists || initial.account_id !== accountId) ? Math.max(0, signedBalance(acct)) : exists ? initial.start_value ?? 0 : 0;
       row = { kind, name: name.trim(), icon: icon || null, target: a, target_date: d, account_id: acct?.id ?? null, refills, start_value: refills ? 0 : startValue };
     } else if (kind === 'transfer') {
+      const card = transferId?.startsWith('card:') ? transferId.slice(5) : null;
+      if (card) {
+        // All of a card's transfers: from what they all started at (with fees) down to nothing, by the last promo end.
+        const all = (transfers ?? []).filter((x) => x.toAccountId === card && !x.closedOn);
+        if (!all.length) { setError('That card has no open balance transfers.'); return; }
+        row = { kind, name: name.trim() || `${accounts.find((a) => a.id === card)?.name ?? 'Card'} transfers cleared`, icon: icon || null, target: 0, target_date: d, account_id: card, transfer_id: null, refills: false,
+          start_value: all.reduce((x, y) => x + y.amount + y.fee, 0) };
+        const { error } = exists ? await supabase.from('goals').update(row).eq('id', initial.id!) : await supabase.from('goals').insert({ ...row, start_date: today() });
+        if (error) setError(error.message); else { toast('Saved'); onSaved(); onClose(); }
+        return;
+      }
       const bt = (transfers ?? []).find((x) => x.id === transferId);
       if (!bt) { setError('Pick the balance transfer to clear.'); return; }
       // Progress runs from the whole transfer (with its fee) down to nothing; the date is when its promo rate ends.
@@ -193,9 +205,15 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
         </>
       ) : kind === 'transfer' ? (
         <>
-          <Field t={t} label="Balance transfer" hint="What's left of it follows how the card shares out your payments (see Balance transfers on the Credit cards page).">
+          <Field t={t} label="Balance transfer" hint="Best: all of a card's transfers, since the card pays them off one after another. What's left follows how the card shares out your payments, and the monthly amount is the same as on the Balance transfers card.">
             {transfers == null ? <Text style={{ color: t.muted }}>Loading…</Text> : transfers.filter((x) => !x.closedOn).length ? (
-              <View style={styles.chips}>{transfers.filter((x) => !x.closedOn).map((x) => {
+              <View style={styles.chips}>{[...new Set(transfers.filter((x) => !x.closedOn).map((x) => x.toAccountId))].map((cid) => {
+                const all = transfers.filter((x) => x.toAccountId === cid && !x.closedOn), card = accounts.find((a) => a.id === cid);
+                const left = all.reduce((x, y) => x + transferProgress(y, card ? owedOn(card) : Infinity, today()).remaining, 0);
+                const end = all.reduce((x, y) => (y.promoEnd && y.promoEnd > x ? y.promoEnd : x), '');
+                return <Chip key={`card:${cid}`} label={`All of ${card?.name ?? 'a card'}'s transfers · ${money0(left)} left`} on={transferId === `card:${cid}`}
+                  onPress={() => { setTransferId(`card:${cid}`); if (end) setDate(end); if (!name.trim()) setName(`${card?.name ?? 'Card'} transfers cleared`); }} />;
+              })}{transfers.filter((x) => !x.closedOn).map((x) => {
                 const from = accounts.find((a) => a.id === x.fromAccountId)?.name ?? 'A card', to = accounts.find((a) => a.id === x.toAccountId);
                 const left = transferProgress(x, to ? owedOn(to) : Infinity, today()).remaining;
                 return <Chip key={x.id} label={`${from} → ${to?.name ?? 'a card'} · ${money0(left)} left`} on={transferId === x.id}

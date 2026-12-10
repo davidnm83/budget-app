@@ -2,7 +2,7 @@
 // credit on the old card, the charge and fee on the new one) once the banks list them. The two sides
 // become a transfer pair under "Balance transfer", so they count as neither spending nor income;
 // the fee stays a charge.
-import { addDays, cardCycle, daysBetween, findTransferTxns, leftOn, minimumPayment, planHeld, plansOnStatement, regularFromInterest, round2, statementCharges, statementInterest, transferLedger, type BalanceTransfer } from '@budget-app/core';
+import { addDays, cardCycle, daysBetween, dueDatesUntil, planSchedule, transferPlan, type TransferPlan, findTransferTxns, leftOn, minimumPayment, planHeld, plansOnStatement, regularFromInterest, round2, statementCharges, statementInterest, transferLedger, type BalanceTransfer } from '@budget-app/core';
 import { isOffline } from './offline';
 import { supabase } from './supabase';
 
@@ -12,6 +12,8 @@ export interface CardTransfer extends BalanceTransfer {
   leftAmount?: number | null; leftOn?: string | null;
   /** The card's regular balance now as the app works it out, and the statement interest it was last set from (the same on each of a card's transfers). */
   regular?: { now: number; close: string | null; interest: number; atClose: number | null };
+  /** The one monthly payment that clears the card's transfers in time (the same on each of a card's transfers), and the due day it goes by. */
+  plan?: TransferPlan & { dueDay: number };
 }
 export type TransferInput = Omit<CardTransfer, 'id'>;
 const CATEGORY = 'Balance transfer';
@@ -99,7 +101,22 @@ async function withHistory(list: CardTransfer[]): Promise<void> {
     const onTransfers = mine.reduce((s, t) => s + (leftOn(ledger.get(t.id), now) ?? 0), 0);
     const seen = last as { close: string; interest: number; atClose: number } | null;
     const regular = { now: round2(Math.max(0, owedNow - heldOn(now) - onTransfers)), close: seen?.close ?? null, interest: seen?.interest ?? 0, atClose: seen?.atClose ?? null };
-    for (const t of mine) { t.history = ledger.get(t.id); t.regular = regular; }
+    // One payment a month, on each due date until the last promo ends, that clears them all in time.
+    let plan: (TransferPlan & { dueDay: number }) | undefined;
+    const lastEnd = mine.reduce((x, t) => (t.promoEnd && t.promoEnd > x ? t.promoEnd : x), '');
+    if (a.statement_day && a.due_day && lastEnd) {
+      const dueDates = dueDatesUntil(now, a.statement_day, a.due_day, lastEnd, !!m?.mondays);
+      const active = v.plans.filter((p: any) => !p.closedOn);
+      // A payment covers the instalments billed on the statement before it (about a month's worth).
+      const extraAt = (due: string) => active.reduce((s2, p) => s2 + planSchedule(p).filter((x) => x.date > addDays(due, -31) && x.date <= due && x.date > now)
+        .reduce((s3, x) => s3 + x.principal + (p.postCharges === false ? 0 : x.interest + x.monthlyFee), 0), 0);
+      const core = !rule || rule.base === 'percent' ? Math.max(rule?.floor ?? 10, (owedNow * (rule?.amount ?? 3)) / 100) : rule.amount;
+      plan = { ...transferPlan({
+        transfers: mine.map((t) => ({ id: t.id, left: leftOn(ledger.get(t.id), now) ?? t.amount + t.fee, apr: t.promoApr, promoEnd: t.promoEnd })),
+        regular: regular.now, regularApr: a.apr == null ? null : Number(a.apr), dueDates, extraAt, core,
+      }), dueDay: a.due_day };
+    }
+    for (const t of mine) { t.history = ledger.get(t.id); t.regular = regular; t.plan = plan; }
   }
 }
 
