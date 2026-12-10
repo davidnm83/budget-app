@@ -38,6 +38,7 @@ import { loadPlans, type CardPlan } from '@/lib/paymentPlans';
 import { loadMinimums, onStatementDays, setCloseDayNext, type CardMinimum } from '@/lib/cardMinimums';
 import { MinimumCheckSheet, MinimumLine } from '@/components/CardMinimum';
 import { PlansCard } from '@/components/PaymentPlans';
+import { CardDebtField } from '@/components/CardDebt';
 import { supabase } from '@/lib/supabase';
 import { useTheme, type Theme } from '@/lib/theme';
 import { accountHistory, bankBalance, followsSnapshots, signedBalance, type Account, type Snapshot } from '@/lib/types';
@@ -560,6 +561,12 @@ function DetailsTab({ t, account, accounts, onChanged, onClose }: { t: Theme; ac
           <Text style={{ color: t.muted, fontSize: 12 }}>Some banks (MBNA, for one) put what's dated on the closing day on the next statement. Checking a statement against the bank sets this for you when it explains the difference.</Text>
           <Button title={label('card', 'Save card details')} kind="plain" onPress={saveCard} />
           <Text style={{ color: t.muted, fontSize: 12 }}>The limit fills in from the bank when it reports one. Days are days of the month (e.g. 20 and 10).</Text>
+        </Field>
+      )}
+
+      {account.type === 'credit' && (
+        <Field t={t} label="Budget paying down debt">
+          <CardDebtField t={t} account={account} input={input} onChanged={onChanged} />
         </Field>
       )}
 

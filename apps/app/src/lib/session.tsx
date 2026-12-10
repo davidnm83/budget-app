@@ -18,8 +18,8 @@ function signedIn(s: Session) {
   if (warmed) clearTimeout(warmed);
   warmed = setTimeout(() => {
     refreshSaved(s.access_token).catch(() => {});
-    // Card payment plans: add any instalment that has come due since the app was last open.
-    import('./paymentPlans').then((m) => m.syncPlans()).catch(() => {});
+    // Card payment plans: add any instalment that has come due since the app was last open; then the debt part of card payments (after, so it sees them).
+    import('./paymentPlans').then((m) => m.syncPlans()).catch(() => {}).then(() => import('./cardDebt')).then((m) => m.syncDebt()).catch(() => {});
     // Pay later: file payments that have come in, and keep what's owed current.
     import('./payLater').then((m) => m.syncPayLater()).catch(() => {});
   }, 4000);

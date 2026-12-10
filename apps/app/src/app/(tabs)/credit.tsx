@@ -52,6 +52,7 @@ export default function Credit() {
       const ps = await loadPlans();
       setPlans(ps);
       await syncPlans(ps).catch(() => 0);
+      await import('@/lib/cardDebt').then((m) => m.syncDebt()).catch(() => 0);
       // Balance transfers: link the transactions the banks have listed since last time.
       const bt = await loadTransfers();
       await linkTransfers(bt).catch(() => false);

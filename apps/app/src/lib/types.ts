@@ -7,6 +7,8 @@ export interface Account {
   official_name?: string | null; plan_include?: boolean; plan_buffer?: number; start_balance?: number | null;
   credit_limit?: number | null; statement_day?: number | null; due_day?: number | null; apr?: number | null;
   loan_payment_match?: string | null; loan_paying_account_id?: string | null; loan_last_balance?: number | null; loan_last_balance_date?: string | null; icon?: string | null; csv_reminder?: boolean | null;
+  /** Cards: the budget category the debt part of each payment counts under (lib/cardDebt.ts), and from when. */
+  debt_category_id?: string | null; debt_from?: string | null;
   /** Cards: still owed on payment plans the bank has moved off its balance (added by loadAccounts), and those plans. */
   off_balance?: number; off_plans?: PlanOnCard[];
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, dueDatesUntil, transferPlan, transferPaceAt, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
+import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, dueDatesUntil, transferPlan, transferPaceAt, debtPaydown, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
 
 describe('loan payoff', () => {
   const txns = [
@@ -314,5 +314,28 @@ describe('a monthly amount you choose for a card\'s transfers', () => {
     expect(oct.on! > '2027-10-19').toBe(true); // cleared later, at the regular rate
     const plan = transferPlan(o);
     expect(transferPaceAt(o, plan.perMonth!, 21.99).inTime).toBe(true);
+  });
+});
+
+describe('debtPaydown', () => {
+  const closes = ['2026-10-16', '2026-11-16', '2026-12-16'];
+  it('a payment first covers the spending on the statement it pays; the rest paid down debt', () => {
+    const spending = [
+      { date: '2026-11-03', amount: -9.15 },   // interest
+      { date: '2026-11-16', amount: -20.02 },  // a payment plan instalment
+      { date: '2026-11-20', amount: -50 },     // next statement's: not this payment's
+    ];
+    const m = debtPaydown({ payments: [{ id: 'old', date: '2026-11-12', amount: 300 }, { id: 'p', date: '2026-12-12', amount: 458 }], spending, closes, from: '2026-12-01' });
+    expect([...m]).toEqual([['p', 428.83]]);
+  });
+  it('spending a payment did not cover is covered by the next one first; refunds reduce it', () => {
+    const spending = [{ date: '2026-10-05', amount: -100 }, { date: '2026-10-08', amount: 30 }, { date: '2026-10-25', amount: -40 }];
+    const m = debtPaydown({ payments: [{ id: 'a', date: '2026-11-10', amount: 50 }, { id: 'b', date: '2026-12-10', amount: 200 }], spending, closes, from: '2026-11-01' });
+    expect(m.get('a')).toBe(0);
+    expect(m.get('b')).toBe(140); // 20 left from October and November's 40 come first
+  });
+  it('two payments on one statement share its spending in date order', () => {
+    const m = debtPaydown({ payments: [{ id: 'a', date: '2026-11-20', amount: 10 }, { id: 'b', date: '2026-12-01', amount: 100 }], spending: [{ date: '2026-11-01', amount: -25 }], closes, from: '2026-11-01' });
+    expect([m.get('a'), m.get('b')]).toEqual([0, 85]);
   });
 });

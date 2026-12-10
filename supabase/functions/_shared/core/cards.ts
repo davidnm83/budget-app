@@ -580,3 +580,37 @@ export function statedBalance(checks: { close: IsoDate; balance: number }[] | nu
   const c = (checks ?? []).find((x) => Math.abs(daysBetween(x.close, lastClose)) <= 3);
   return c ? c.balance : null;
 }
+
+/**
+ * How much of each card payment paid down debt, as opposed to spending already counted in the budget.
+ * A payment pays the statement before it (the latest close before its date). It first covers that statement's
+ * spending (purchases, interest, fees, payment plan instalments, less refunds: `spending` lines, negative = spent),
+ * plus anything earlier statements left unpaid; the rest of it paid down older debt (balance transfers, a balance
+ * carried from before). Only payments on or after `from` are returned, by id.
+ */
+export function debtPaydown(o: {
+  payments: { id: string; date: IsoDate; amount: number }[];
+  spending: { date: IsoDate; amount: number }[];
+  closes: IsoDate[];
+  from: IsoDate;
+}): Map<string, number> {
+  const out = new Map<string, number>();
+  const closes = [...new Set(o.closes)].sort();
+  const pays = o.payments.filter((p) => p.amount > 0).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+  const first = pays.find((p) => p.date >= o.from);
+  if (!first) return out;
+  // The statement the first counted payment pays; what came before it is taken as settled.
+  let k = closes.reduce((x, c, i) => (c < first.date ? i : x), -1);
+  if (k < 0) return out;
+  let owed = 0;
+  for (; k < closes.length; k++) {
+    const prev = k > 0 ? closes[k - 1] : '0000-00-00', close = closes[k], next = closes[k + 1] ?? '9999-12-31';
+    owed = Math.max(0, owed - o.spending.filter((s) => s.date > prev && s.date <= close).reduce((x, s) => x + s.amount, 0));
+    for (const p of pays.filter((x) => x.date > close && x.date <= next)) {
+      const covers = Math.min(p.amount, owed);
+      owed = round2(owed - covers);
+      if (p.date >= o.from) out.set(p.id, round2(p.amount - covers));
+    }
+  }
+  return out;
+}
