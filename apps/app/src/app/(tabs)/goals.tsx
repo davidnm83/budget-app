@@ -130,7 +130,31 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
     supabase.from('recurring').select('id, name, card_rule').eq('card_account_id', cardId).eq('kind', 'bill').then(({ data }) => setBills((data ?? []) as any[]));
   }, [cardId]);
   const follows = follow ?? (!!bills?.length && bills.every((x) => x.card_rule === 'transfers'));
-  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId, pay, follow]);
+  // When the goal started, and what was saved or owed then (worked out from the account's transactions when left empty).
+  const [startDate, setStartDate] = useState(initial.start_date ?? today());
+  const [startText, setStartText] = useState(initial.id && initial.start_value ? String(initial.start_value) : '');
+  // A payoff: what you'll pay a month, and the bill in the planner that follows the goal (recurring.goal_id).
+  const [monthly, setMonthly] = useState(initial.monthly != null ? String(initial.monthly) : '');
+  const [payBills, setPayBills] = useState<{ id: string; name: string; card_account_id: string | null; goal_id: string | null }[] | null>(null);
+  const [billId, setBillId] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (kind !== 'payoff' || payBills) return;
+    supabase.from('recurring').select('id, name, card_account_id, goal_id').eq('kind', 'bill').eq('active', true).order('name').then(({ data }) => setPayBills((data ?? []) as any[]));
+  }, [kind, payBills]);
+  const linked = billId !== undefined ? billId : payBills?.find((b) => initial.id && b.goal_id === initial.id)?.id ?? null;
+  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId, pay, follow, startDate, startText, monthly, billId]);
+  /** What an account held (or owed, for a loan or card) at the end of a day: today's balance less what came after. */
+  const balanceThen = async (a: Account, day: string, owed: boolean) => {
+    const { data } = await supabase.from('transactions').select('amount').eq('account_id', a.id).gt('date', day).eq('pending', false).limit(10000);
+    const after = ((data ?? []) as any[]).reduce((x, r) => x + Number(r.amount), 0);
+    const signed = signedBalance(a) - after;
+    return Math.round(Math.max(0, owed ? -signed : signed) * 100) / 100;
+  };
+  const fillStart = async (day: string, acctId = accountId) => {
+    const a = accounts.find((x) => x.id === acctId);
+    if (!a || kind === 'transfer' || (kind === 'save' && refills)) return;
+    setStartText(String(day >= today() ? (kind === 'payoff' ? owedOn(a) : Math.max(0, signedBalance(a))) : await balanceThen(a, day, kind === 'payoff')));
+  };
   const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
   const visible = accounts.filter((a) => !a.is_hidden);
   const savings = visible.filter((a) => a.type === 'depository' || a.type === 'investment');
@@ -142,6 +166,10 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
     if (!name.trim() && kind !== 'transfer') { setError('Give the goal a name.'); return; }
     if (date.trim() && !d) { setError('That date isn’t a date.'); return; }
     if (refills && !d) { setError('A fund that refills each year needs the date it’s for.'); return; }
+    const start = toIsoDate(startDate);
+    if (!start) { setError('Enter the day the goal started.'); return; }
+    const typed = startText.trim() ? parseMoney(startText) : null;
+    if (typed != null && (isNaN(typed) || typed < 0)) { setError('The starting amount isn’t an amount.'); return; }
     let row: Record<string, unknown>;
     if (kind === 'save') {
       const a = parseMoney(target);
@@ -149,7 +177,7 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
       const acct = visible.find((x) => x.id === accountId);
       // Counting an account: progress starts from its balance today (only when the goal is new or the account changed).
       const startValue = acct && (!exists || initial.account_id !== accountId) ? Math.max(0, signedBalance(acct)) : exists ? initial.start_value ?? 0 : 0;
-      row = { kind, name: name.trim(), icon: icon || null, target: a, target_date: d, account_id: acct?.id ?? null, refills, start_value: refills ? 0 : startValue };
+      row = { kind, name: name.trim(), icon: icon || null, target: a, target_date: d, account_id: acct?.id ?? null, refills, start_value: refills ? 0 : acct && typed != null ? typed : startValue, start_date: start };
     } else if (kind === 'transfer') {
       const card = transferId?.startsWith('card:') ? transferId.slice(5) : null;
       if (card) {
@@ -157,7 +185,7 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
         const all = (transfers ?? []).filter((x) => x.toAccountId === card && !x.closedOn);
         if (!all.length) { setError('That card has no open balance transfers.'); return; }
         row = { kind, name: name.trim() || `${accounts.find((a) => a.id === card)?.name ?? 'Card'} transfers cleared`, icon: icon || null, target: 0, target_date: d, account_id: card, transfer_id: null, refills: false,
-          start_value: all.reduce((x, y) => x + y.amount + y.fee, 0) };
+          start_value: all.reduce((x, y) => x + y.amount + y.fee, 0), start_date: start };
         if (pay != null) {
           const v = pay.trim() ? parseMoney(pay) : null;
           if (v != null && !(v > 0)) { setError('Enter what you’ll pay a month, like 400, or leave it empty for the app’s amount.'); return; }
@@ -167,23 +195,32 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
           const { error } = await supabase.from('recurring').update({ card_rule: follow ? 'transfers' : 'statement' }).in('id', bills.map((x) => x.id));
           if (error) { setError(/check constraint/.test(error.message) ? 'This needs the newest database update (supabase db push).' : error.message); return; }
         }
-        const { error } = exists ? await supabase.from('goals').update(row).eq('id', initial.id!) : await supabase.from('goals').insert({ ...row, start_date: today() });
+        const { error } = exists ? await supabase.from('goals').update(row).eq('id', initial.id!) : await supabase.from('goals').insert(row);
         if (error) setError(error.message); else { toast('Saved'); onSaved(); onClose(); }
         return;
       }
       const bt = (transfers ?? []).find((x) => x.id === transferId);
       if (!bt) { setError('Pick the balance transfer to clear.'); return; }
       // Progress runs from the whole transfer (with its fee) down to nothing; the date is when its promo rate ends.
-      row = { kind, name: name.trim(), icon: icon || null, target: 0, target_date: d, account_id: bt.toAccountId, transfer_id: bt.id, refills: false, start_value: bt.amount + bt.fee };
+      row = { kind, name: name.trim(), icon: icon || null, target: 0, target_date: d, account_id: bt.toAccountId, transfer_id: bt.id, refills: false, start_value: bt.amount + bt.fee, start_date: start };
     } else {
       const acct = debts.find((x) => x.id === accountId);
       if (!acct) { setError('Pick the loan or card to pay off.'); return; }
-      const startValue = !exists || initial.account_id !== accountId ? owedOn(acct) : initial.start_value ?? owedOn(acct);
-      row = { kind, name: name.trim(), icon: icon || null, target: 0, target_date: d, account_id: acct.id, refills: false, start_value: startValue };
+      const startValue = typed ?? (!exists || initial.account_id !== accountId ? owedOn(acct) : initial.start_value ?? owedOn(acct));
+      const m = monthly.trim() ? parseMoney(monthly) : null;
+      if (m != null && !(m > 0)) { setError('Enter what you’ll pay a month, like 300, or leave it empty.'); return; }
+      row = { kind, name: name.trim(), icon: icon || null, target: 0, target_date: d, account_id: acct.id, refills: false, start_value: startValue, start_date: start, monthly: m };
     }
-    const { error } = exists ? await supabase.from('goals').update(row).eq('id', initial.id!) : await supabase.from('goals').insert({ ...row, start_date: today() });
-    if (error) setError(/goals/.test(error.message) ? 'Goals need the newest database update (supabase db push).' : error.message);
-    else { toast('Saved'); onSaved(); onClose(); }
+    const res = exists ? await supabase.from('goals').update(row).eq('id', initial.id!).select('id').single() : await supabase.from('goals').insert(row).select('id').single();
+    if (res.error) { setError(/goals|monthly/.test(res.error.message) ? 'Goals need the newest database update (supabase db push).' : res.error.message); return; }
+    // The planner's payment for a payoff: the chosen bill follows the goal; any other that did stops.
+    if (kind === 'payoff' && billId !== undefined) {
+      const id = res.data.id as string;
+      const off = await supabase.from('recurring').update({ goal_id: null }).eq('goal_id', id);
+      const on = billId ? await supabase.from('recurring').update({ goal_id: id }).eq('id', billId) : { error: null };
+      if (off.error || on.error) { setError((off.error ?? on.error)!.message); return; }
+    }
+    toast('Saved'); onSaved(); onClose();
   };
   const close = async (on: boolean) => {
     const { error } = await supabase.from('goals').update({ closed_on: on ? today() : null }).eq('id', initial.id!);
@@ -201,7 +238,7 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
         {exists && <Button title={initial.closed_on ? 'Reopen' : 'Done'} kind="plain" onPress={() => close(!initial.closed_on)} />}
         <Button title="Save" onPress={save} style={{ flex: 1 }} />
       </View>}>
-      <Segmented value={kind} onChange={(k) => { setKind(k); setAccountId(null); }} options={[{ value: 'save', label: 'Save up' }, { value: 'payoff', label: 'Pay off' }, { value: 'transfer', label: 'Clear a transfer' }]} />
+      <Segmented value={kind} onChange={(k) => { setKind(k); setAccountId(null); setStartText(''); }} options={[{ value: 'save', label: 'Save up' }, { value: 'payoff', label: 'Pay off' }, { value: 'transfer', label: 'Clear a transfer' }]} />
       <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-end' }}>
         <Field t={t} label="Icon"><EmojiField value={icon} onChange={setIcon} placeholder={kind === 'save' ? '🎯' : '🏁'} /></Field>
         <View style={{ flex: 1 }}><Field t={t} label="Name"><TextInput value={name} onChangeText={setName} placeholder={kind === 'save' ? 'e.g. Emergency fund' : 'e.g. Car loan gone'} placeholderTextColor={t.muted} style={input} /></Field></View>
@@ -214,8 +251,8 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
           </View>
           <Field t={t} label="What counts" hint={accountId ? 'Progress is that account’s balance, measured from what’s in it today.' : 'Progress is the money you mark for it with Add money; it stays in your accounts.'}>
             <View style={styles.chips}>
-              <Chip label="Money I set aside" on={!accountId} onPress={() => setAccountId(null)} />
-              {savings.map((a) => <Chip key={a.id} label={a.name} on={accountId === a.id} onPress={() => { setAccountId(a.id); setRefills(false); }} />)}
+              <Chip label="Money I set aside" on={!accountId} onPress={() => { setAccountId(null); setStartText(''); }} />
+              {savings.map((a) => <Chip key={a.id} label={a.name} on={accountId === a.id} onPress={() => { setAccountId(a.id); setRefills(false); fillStart(toIsoDate(startDate) ?? today(), a.id); }} />)}
             </View>
           </Field>
           {!accountId && (
@@ -266,13 +303,35 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
       ) : (
         <>
           <Field t={t} label="Loan or card">
-            {debts.length ? <View style={styles.chips}>{debts.map((a) => <Chip key={a.id} label={`${a.name} · ${money0(owedOn(a))}`} on={accountId === a.id} onPress={() => setAccountId(a.id)} />)}</View>
+            {debts.length ? <View style={styles.chips}>{debts.map((a) => <Chip key={a.id} label={`${a.name} · ${money0(owedOn(a))}`} on={accountId === a.id} onPress={() => { setAccountId(a.id); fillStart(toIsoDate(startDate) ?? today(), a.id); }} />)}</View>
               : <Text style={{ color: t.muted }}>No loans or cards yet.</Text>}
           </Field>
-          <Field t={t} label="Paid off by (optional)" hint="Progress is what’s been paid off since the goal started.">
+          <Field t={t} label="Paid off by (optional)" hint="Progress is what’s been paid off since the goal started. The monthly amount it needs includes interest at the card's or loan's rate.">
             <DateField value={date} onChange={setDate} />
           </Field>
+          <Field t={t} label="I'll pay a month (optional)" hint="The goal shows when that pays it off and the interest until then, and whether it makes the date. Empty: the amount that pays it off by the date.">
+            <TextInput value={monthly} onChangeText={setMonthly} keyboardType="decimal-pad" placeholder={initial.kind === 'payoff' && initial.progress?.perMonth != null && initial.monthly == null ? String(Math.round(initial.progress.perMonth)) : 'e.g. 300'}
+              placeholderTextColor={t.muted} style={input} />
+          </Field>
+          <Field t={t} label="Planner payment" hint="The bill that pays it follows the goal in the planner: your amount above, else what's needed by the date.">
+            {payBills == null ? <Text style={{ color: t.muted }}>Loading…</Text> : payBills.length ? (
+              <View style={styles.chips}>
+                <Chip label="None" on={!linked} onPress={() => setBillId(null)} />
+                {[...payBills].sort((a, b) => Number(b.card_account_id === accountId) - Number(a.card_account_id === accountId)).map((b) => (
+                  <Chip key={b.id} label={b.name} on={linked === b.id} onPress={() => setBillId(b.id)} />
+                ))}
+              </View>
+            ) : <Text style={{ color: t.muted }}>No bills yet. Add the payment under Bills, then choose it here.</Text>}
+          </Field>
         </>
+      )}
+      <Field t={t} label="Started on" hint={kind === 'transfer' ? 'Pace is measured from this day to the date above.' : kind === 'save' && !accountId ? 'Pace is measured from this day.' : 'Pace is measured from this day. Changing it works out what was there then from the account’s transactions; type over it if the bank shows otherwise.'}>
+        <DateField value={startDate} onChange={(v) => { setStartDate(v); const iso = toIsoDate(v); if (iso) fillStart(iso); }} />
+      </Field>
+      {(kind === 'payoff' || (kind === 'save' && !!accountId && !refills)) && (
+        <Field t={t} label={kind === 'payoff' ? 'Owed when it started' : 'In the account when it started'}>
+          <TextInput value={startText} onChangeText={setStartText} keyboardType="decimal-pad" placeholder="What it was then (today's balance if empty)" placeholderTextColor={t.muted} style={input} />
+        </Field>
       )}
       {!!error && <Text style={{ color: t.danger }}>{error}</Text>}
     </Sheet>

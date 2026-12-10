@@ -257,7 +257,7 @@ describe('import reminders', () => {
   });
 });
 
-import { backupsToDelete, biggestChanges, goalProgress, nextRefillDate, payoffDateAtPace, radarGoals, radarSubscriptions, receiptMatches } from '../src/index.ts';
+import { backupsToDelete, biggestChanges, goalProgress, nextRefillDate, payoffDateAtPace, payoffNeeded, payoffPace, radarGoals, radarSubscriptions, receiptMatches } from '../src/index.ts';
 describe('goals', () => {
   it('measures a savings goal against an even pace', () => {
     // $0 → $1,200 over Jan–Dec; on Jul 1 an even pace is about $595.
@@ -352,3 +352,21 @@ describe('transactions read from overlapping screenshots', () => {
   });
 });
 
+
+describe('payoff goals with interest', () => {
+  it('the steady payment that clears a balance in so many months, with and without interest', () => {
+    expect(payoffNeeded(1200, 0, 12)).toBe(100);
+    // $2,000 at 19.99% a year over 12 months: about $185.25.
+    expect(payoffNeeded(2000, 0.1999 / 12, 12)).toBeCloseTo(185.25, 0);
+  });
+  it('paying a set amount: when it is paid off, the interest, and what is left by the date', () => {
+    const p = payoffPace(2000, 0.1999 / 12, 185.26, '2027-12-15', '2026-12-15');
+    expect(p.months).toBe(12);
+    expect(p.shortBy).toBe(0);
+    expect(p.interest).toBeGreaterThan(200);
+    const slow = payoffPace(2000, 0.1999 / 12, 100, '2027-12-15', '2026-12-15');
+    expect(slow.months).toBeGreaterThan(20);
+    expect(slow.shortBy).toBeGreaterThan(900);
+    expect(payoffPace(2000, 0.02, 30, null, '2026-12-15').payoffDate).toBeNull(); // doesn't cover the interest
+  });
+});

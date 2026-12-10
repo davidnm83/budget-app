@@ -82,3 +82,40 @@ export function payoffDateAtPace(owedThen: number, owedNow: number, monthsBetwee
   if (perMonth <= 0 || owedNow <= 0) return null;
   return addDays(today, Math.ceil((owedNow / perMonth) * DAYS_PER_MONTH));
 }
+
+/** Monthly payments left until `targetDate` (a payment in each month that has started, give or take a few days). */
+export const paymentsUntil = (today: IsoDate, targetDate: IsoDate) => Math.max(0, Math.ceil(daysBetween(today, targetDate) / DAYS_PER_MONTH - 0.1));
+
+/** The steady monthly payment that pays off `owed` in `months` payments, with interest at `rate` a month (APR ÷ 12). */
+export function payoffNeeded(owed: number, rate: number, months: number): number {
+  if (owed <= 0.005) return 0;
+  const n = Math.max(1, Math.ceil(months));
+  return round2(rate > 0 ? (owed * rate) / (1 - Math.pow(1 + rate, -n)) : owed / n);
+}
+
+export interface PayoffPace {
+  /** When it's paid off at that amount; null when the payment doesn't cover the interest. */
+  payoffDate: IsoDate | null;
+  months: number | null;
+  /** Interest until then. */
+  interest: number;
+  /** With a target date: still owed then (0 when it's paid off in time). */
+  shortBy: number;
+}
+
+/** Paying `perMonth` a month on `owed` at `rate` a month: when it's paid off, the interest, and what's left by `targetDate`. */
+export function payoffPace(owed: number, rate: number, perMonth: number, targetDate: IsoDate | null, today: IsoDate): PayoffPace {
+  let b = owed, interest = 0, months = 0, left: number | null = null;
+  const by = targetDate ? paymentsUntil(today, targetDate) : null;
+  while (b > 0.005 && months < 600) {
+    if (by != null && months === by) left = b;
+    const i = b * rate;
+    if (perMonth <= i + 0.005) { months = -1; break; }
+    interest += i;
+    b = Math.max(0, b + i - perMonth);
+    months++;
+  }
+  if (by != null && left == null && months >= 0 && months <= by) left = 0;
+  const date = months < 0 || b > 0.005 ? null : addDays(today, Math.round(months * DAYS_PER_MONTH));
+  return { payoffDate: date, months: date ? months : null, interest: round2(interest), shortBy: round2(left ?? (by != null ? b : 0)) };
+}

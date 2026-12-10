@@ -197,6 +197,7 @@ export function BillForm({ initial, accounts, categories, onClose, onSaved }: {
           <Switch value={remind ?? !!cardId} onValueChange={setRemind} accessibilityLabel="Remind me on the day" />
         </View>
       )}
+      {!!(initial as any).goal_id && <Text style={{ color: t.muted, fontSize: 12 }}>The planner's amount follows a payoff goal while it's open (Goals → the goal → Planner payment).</Text>}
       {!(kind === 'bill' && cardId && cardRule !== 'custom') && <Field t={t} label="Amount">
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
           <TextInput value={amount} onChangeText={setAmount} keyboardType="decimal-pad" placeholder="0.00" placeholderTextColor={t.muted} style={[input, { flex: 1 }]} />

@@ -25,7 +25,21 @@ async function fetchAll<T>(make: (from: number, to: number) => PromiseLike<{ dat
 export async function loadRecurring(): Promise<Recurring[]> {
   const { data, error } = await supabase.from('recurring').select('*').order('name');
   if (error) throw new Error(error.message);
-  return resolveCardBills((data ?? []).map((r: any) => ({ ...r, amount: Number(r.amount) })));
+  return resolveGoalBills(await resolveCardBills((data ?? []).map((r: any) => ({ ...r, amount: Number(r.amount) }))));
+}
+
+/**
+ * A bill that follows a payoff goal (recurring.goal_id): what you'll pay a month on the goal, else what pays it off by its
+ * date (with interest). Once the goal is done or closed, the bill goes back to its own amount.
+ */
+async function resolveGoalBills(list: Recurring[]): Promise<Recurring[]> {
+  if (!list.some((r: any) => r.goal_id)) return list;
+  const { goals } = await import('./goals').then((m) => m.loadGoals()).catch(() => ({ goals: [] as import('./goals').Goal[] }));
+  return list.map((r: any) => {
+    const g = r.goal_id ? goals.find((x) => x.id === r.goal_id) : null;
+    const amount = g && g.kind === 'payoff' && !g.closed_on && !g.progress.done ? g.paying ?? g.progress.perMonth : null;
+    return amount ? { ...r, amount: -amount, estimated: true } : r;
+  });
 }
 
 /**
