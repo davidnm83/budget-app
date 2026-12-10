@@ -295,6 +295,27 @@ export function balanceAt(current: number, txns: { date: IsoDate; amount: number
   return round2(current - txns.filter((t) => t.date >= date).reduce((s, t) => s + t.amount, 0));
 }
 
+/**
+ * Balance at the start of `date`, worked from the nearest balance the bank actually reported: its saved
+ * end-of-day balance (`snaps`; only ones that end before the day before `before`) closest to the day before, or else today's. Working
+ * back from today alone lets one missed or wrong transaction shift every earlier day; a saved balance
+ * limits that to the days between it and `date`.
+ */
+export function balanceFrom(current: number, today: IsoDate, txns: { date: IsoDate; amount: number }[], snaps: { date: IsoDate; balance: number }[], date: IsoDate, before: IsoDate = today): number {
+  const eve = addDays(date, -1);
+  const gap = (d: IsoDate) => Math.abs(Date.parse(d) - Date.parse(eve));
+  let near: { date: IsoDate; balance: number } | null = null;
+  const last = addDays(before, -1);
+  for (const s of snaps) if (s.date < last && s.date < today && (!near || gap(s.date) < gap(near.date) || (gap(s.date) === gap(near.date) && s.date > near.date))) near = s;
+  // Today's balance is closer than any saved one: work back from it as before.
+  if (!near || gap(today) <= gap(near.date)) return balanceAt(current, txns.filter((t) => t.date <= today), date);
+  const s = near;
+  // Back from a later saved balance, or forward from an earlier one.
+  return round2(s.date >= eve
+    ? s.balance - txns.filter((t) => t.date >= date && t.date <= s.date).reduce((x, t) => x + t.amount, 0)
+    : s.balance + txns.filter((t) => t.date > s.date && t.date < date).reduce((x, t) => x + t.amount, 0));
+}
+
 /** End-of-period balances going back from today: one point per `stepDays` (e.g. 7 for weekly). */
 export function balanceHistory(current: number, txns: { date: IsoDate; amount: number }[], today: IsoDate, points: number, stepDays: number) {
   const sorted = [...txns].sort((a, b) => b.date.localeCompare(a.date));

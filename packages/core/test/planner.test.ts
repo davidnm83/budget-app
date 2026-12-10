@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { amountMatches, balanceAt, balanceHistory, buildWeek, detectRecurring, expandPlan, matchDues, occurrences } from '../src/index.ts';
+import { amountMatches, balanceAt, balanceFrom, balanceHistory, buildWeek, detectRecurring, expandPlan, matchDues, occurrences } from '../src/index.ts';
 
 const r = (o: any) => ({ id: 'r1', name: 'Phone', kind: 'bill', amount: -80, estimated: false, frequency: 'monthly', start_date: '2026-01-31',
   end_date: null, account_id: 'chq', category_id: null, match_text: 'ROGERS', active: true, ...o });
@@ -106,6 +106,29 @@ describe('weekly planner', () => {
     expect(balanceHistory(500, tx, '2026-09-30', 3, 1)).toEqual([
       { date: '2026-09-28', balance: 400 }, { date: '2026-09-29', balance: 400 }, { date: '2026-09-30', balance: 500 },
     ]);
+  });
+});
+
+describe('past balances from the bank\'s saved balances', () => {
+  // Today (Dec 10) the bank says 700. A deposit of 300 on Nov 20 is in the app but never happened at the bank.
+  const tx = [{ date: '2026-11-05', amount: -50 }, { date: '2026-11-20', amount: 300 }, { date: '2026-12-02', amount: -100 }];
+  const snaps = [{ date: '2026-11-01', balance: 850 }, { date: '2026-11-30', balance: 800 }];
+  it('works back from today when nothing was saved', () => {
+    expect(balanceFrom(700, '2026-12-10', tx, [], '2026-11-02')).toBe(550);
+  });
+  it('uses the saved balance closest to the day before', () => {
+    // The wrong deposit drags everything before it down when worked back from today; the saved balances don't.
+    expect(balanceAt(700, tx, '2026-11-02')).toBe(550);
+    expect(balanceFrom(700, '2026-12-10', tx, snaps, '2026-11-02')).toBe(850);
+    // Nov 10: forward from Nov 1 through the -50.
+    expect(balanceAt(700, tx, '2026-11-10')).toBe(500);
+    expect(balanceFrom(700, '2026-12-10', tx, snaps, '2026-11-10')).toBe(800);
+    // Nov 25: back from Nov 30.
+    expect(balanceFrom(700, '2026-12-10', tx, snaps, '2026-11-25')).toBe(800);
+  });
+  it('leaves out saved balances from the cut-off on, and prefers today when it is closer', () => {
+    expect(balanceFrom(700, '2026-12-10', tx, snaps, '2026-11-25', '2026-11-30')).toBe(balanceFrom(700, '2026-12-10', tx, [snaps[0]], '2026-11-25'));
+    expect(balanceFrom(700, '2026-12-10', tx, snaps, '2026-12-09')).toBe(700);
   });
 });
 

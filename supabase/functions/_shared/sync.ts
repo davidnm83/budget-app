@@ -353,7 +353,7 @@ const GAP_DAYS = 10;
  * How far each account's balance has moved beyond its transactions. The balance when it last agreed
  * with them is the anchor; everything added since (pending included) should explain the change. What
  * doesn't is the gap: money the bank has counted but not listed yet. The anchor moves on once the
- * gap closes, or after GAP_DAYS.
+ * gap closes, after GAP_DAYS, or while syncs haven't run on each of the last two days (no gap is kept then).
  */
 export async function trackBalanceGaps(admin: Admin, accountIds: string[], today = todayIn(Deno.env.get('APP_TIMEZONE') ?? 'UTC')): Promise<void> {
   if (!accountIds.length) return;
@@ -363,6 +363,10 @@ export async function trackBalanceGaps(admin: Admin, accountIds: string[], today
   for (const a of (rows ?? []) as any[]) {
     if (a.current_balance == null) continue;
     const signed = (a.type === 'credit' || a.type === 'loan' ? -1 : 1) * Number(a.current_balance);
+    // Synced on each of the two days before? After a break (a bank sign-in that lapsed, the app not opened), the balance
+    // and the transactions come back out of step for a while, and the difference isn't money the bank hasn't listed.
+    const { data: recent } = await admin.from('balance_snapshots').select('date').eq('account_id', a.id).gte('date', addDays(today, -2)).lt('date', today);
+    const steady = new Set(((recent ?? []) as any[]).map((r) => String(r.date))).size >= 2;
     // Today's balance as the bank gave it (IDEA-2). Quietly skipped before the migration has run.
     await admin.from('balance_snapshots').upsert({ user_id: a.user_id, account_id: a.id, date: today, balance: signed, taken_at: nowIso }, { onConflict: 'account_id,date' });
     let gap = 0;
@@ -374,7 +378,7 @@ export async function trackBalanceGaps(admin: Admin, accountIds: string[], today
       gap = Math.round((signed - (Number(a.balance_anchor) + moved)) * 100) / 100;
     }
     const stale = a.balance_anchor_at && Date.now() - Date.parse(a.balance_anchor_at) > GAP_DAYS * 86_400_000;
-    if (a.balance_anchor == null || Math.abs(gap) < 0.01 || stale) {
+    if (a.balance_anchor == null || Math.abs(gap) < 0.01 || stale || !steady) {
       await admin.from('accounts').update({ balance_anchor: signed, balance_anchor_at: nowIso, balance_gap: 0 }).eq('id', a.id);
     } else {
       await admin.from('accounts').update({ balance_gap: gap }).eq('id', a.id);

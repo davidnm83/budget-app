@@ -251,6 +251,8 @@ Deno.test('a pending transaction is replaced in place when it posts, keeping its
   assertEquals([row.plaid_transaction_id, row.pending, row.amount, row.date, row.category_id, row.notes], ['s1', false, -41.5, '2026-10-04', 'cat-food', 'with Sam']);
 });
 
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+
 Deno.test('balance gap: money the bank counted but has not listed yet', async () => {
   const tables: Record<string, Row[]> = {
     accounts: [{ id: 'a1', type: 'depository', current_balance: 450, balance_anchor: 500, balance_anchor_at: new Date(Date.now() - 86_400_000).toISOString() }],
@@ -259,6 +261,8 @@ Deno.test('balance gap: money the bank counted but has not listed yet', async ()
       // Old history imported today: it didn't move today's balance.
       { id: 'old', account_id: 'a1', amount: 368.94, date: '2024-02-01', created_at: new Date().toISOString() },
     ],
+    // Synced on each of the last two days.
+    balance_snapshots: [daysAgo(2), daysAgo(1)].map((date) => ({ account_id: 'a1', date, balance: 500 })),
   };
   const db = fakeDb(tables);
   await trackBalanceGaps(db, ['a1']);
@@ -267,6 +271,18 @@ Deno.test('balance gap: money the bank counted but has not listed yet', async ()
   tables.transactions.push({ id: 'u', account_id: 'a1', amount: -30, date: new Date().toISOString().slice(0, 10), created_at: new Date().toISOString() });
   await trackBalanceGaps(db, ['a1']);
   assertEquals([tables.accounts[0].balance_gap, tables.accounts[0].balance_anchor], [0, 450]);
+});
+
+Deno.test('balance gap: none kept after a break in syncing', async () => {
+  const tables: Record<string, Row[]> = {
+    accounts: [{ id: 'a1', type: 'depository', current_balance: 950, balance_anchor: 500, balance_anchor_at: new Date(Date.now() - 4 * 86_400_000).toISOString() }],
+    transactions: [],
+    // The bank's sign-in lapsed: nothing synced yesterday.
+    balance_snapshots: [{ account_id: 'a1', date: daysAgo(4), balance: 500 }],
+  };
+  const db = fakeDb(tables);
+  await trackBalanceGaps(db, ['a1']);
+  assertEquals([tables.accounts[0].balance_gap, tables.accounts[0].balance_anchor], [0, 950], 'the balance is taken as it is');
 });
 
 Deno.test('balance snapshots: one a day per account, the last sync of the day wins', async () => {

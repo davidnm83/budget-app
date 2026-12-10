@@ -23,6 +23,7 @@ import { IconButton, TopBar } from '@/components/TopBar';
 import { Card, Chip, Empty, Segmented, Fab } from '@/components/ui';
 import Bills from './bills';
 import { cachedMonth, loadMonth, loadWeek, today, type MonthData, type PlannerData } from '@/lib/plan';
+import { bankBalance, type Account } from '@/lib/types';
 import { PlannerMonth, PlanRow } from '@/components/PlannerMonth';
 import { PeriodStrip, PeriodTitle, useBackToNow, type Period } from '@/components/PeriodStrip';
 import { useTheme, type Theme } from '@/lib/theme';
@@ -152,7 +153,7 @@ export default function Planner() {
           </ScrollView>
         )}
         {!!error && <Text style={{ color: t.danger }}>{error}</Text>}
-        {planAccounts.length > 0 && week === thisWeek && <NotListedYet t={t} accounts={planAccounts.filter((a) => !only || a.id === only)} refresh={data} done={(data?.view.days ?? []).flatMap((d) => d.rows).filter((r) => r.unlisted)} />}
+        {planAccounts.length > 0 && week === thisWeek && <NotListedYet t={t} accounts={planAccounts.filter((a) => !only || a.id === only)} refresh={data} done={(data?.view.days ?? []).flatMap((d) => d.rows).filter((r) => r.unlisted)} onCleared={load} />}
         {data && !planAccounts.length && (
           <Card><Text style={{ color: t.text }}>Choose the accounts that pay your bills: tap one on the Accounts tab (or Settings → Planner & AI) and turn on “Plan bills from this account”.</Text></Card>
         )}
@@ -282,8 +283,17 @@ const styles = StyleSheet.create({
  * What the balances already include but the week's list doesn't count yet: pending transactions,
  * and money the bank has moved without listing it (the balance gap the sync keeps track of).
  */
-function NotListedYet({ t, accounts, refresh, done: doneRows }: { t: Theme; accounts: { id: string; name: string }[]; refresh: unknown; done: WeekRow[] }) {
+function NotListedYet({ t, accounts, refresh, done: doneRows, onCleared }: { t: Theme; accounts: Account[]; refresh: unknown; done: WeekRow[]; onCleared: () => void }) {
   const [lines, setLines] = useState<{ id: string; name: string; pending: number; count: number; gap: number }[]>([]);
+  // Not money the bank is holding back after all (often after a break in syncing): take today's balance as it is.
+  const clear = async (id: string) => {
+    const a = accounts.find((x) => x.id === id);
+    if (!a) return;
+    const { error } = await supabase.from('accounts').update({ balance_gap: 0, balance_anchor: bankBalance(a), balance_anchor_at: new Date().toISOString() }).eq('id', id);
+    if (error) { toast(error.message); return; }
+    setLines((ls) => ls.map((l) => (l.id === id ? { ...l, gap: 0 } : l)).filter((l) => l.count > 0 || Math.abs(l.gap) >= 1));
+    onCleared();
+  };
   const ids = accounts.map((a) => a.id).join(',');
   useEffect(() => {
     if (!accounts.length) return;
@@ -308,6 +318,7 @@ function NotListedYet({ t, accounts, refresh, done: doneRows }: { t: Theme; acco
       {lines.map((l) => ({ ...l, done: doneRows.filter((r) => r.accountId === l.id && r.item).map((r) => r.description), loose: doneRows.some((r) => r.accountId === l.id && !r.item) })).map((l) => (
         <Text key={l.name} style={{ color: t.muted, fontSize: 12 }}>
           ⏳ {l.name}: {[l.count ? `${signed(l.pending)} pending (${l.count})` : '', Math.abs(l.gap) >= 1 ? `${signed(l.gap)} the bank has counted but not listed yet${l.done.length ? ` (${l.done.join(', ')})` : ''}` : ''].filter(Boolean).join(' · ')}.{l.done.length || l.loose ? ' Already in the balance; shown as ⏳ below.' : ' Not in this week’s list until it posts.'}
+          {Math.abs(l.gap) >= 1 && <Text accessibilityRole="button" onPress={() => clear(l.id)} style={{ color: t.accent, fontWeight: '600' }}>{'  '}This isn’t right</Text>}
         </Text>
       ))}
     </View>

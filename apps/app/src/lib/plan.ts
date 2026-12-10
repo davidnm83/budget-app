@@ -1,11 +1,11 @@
 // Data for Bills and the Planner: recurring bills/income, one-off planned entries, the
 // accounts the plan covers, and posted transactions to match against.
 import {
-  addDays, addMonths, balanceAt, buildWeek, monthEnd, monthOf, cardCycle, cardStatement, statedBalance, minimumPayment, planHeld, planUnbilled, transfersOnStatement, expandPlan, round2, todayIn, weekStart as mondayOf,
+  addDays, addMonths, balanceAt, balanceFrom, buildWeek, monthEnd, monthOf, cardCycle, cardStatement, statedBalance, minimumPayment, planHeld, planUnbilled, transfersOnStatement, expandPlan, round2, todayIn, weekStart as mondayOf,
   type PlanEntry, type PlannedItem, type PostedTxn, type Recurring, type Unlisted, type WeekView,
 } from '@budget-app/core';
 import { supabase } from './supabase';
-import { signedBalance, type Account } from './types';
+import { offBalanceAt, signedBalance, type Account } from './types';
 
 /** Today's date on this device (its own time zone). Read from the clock directly: it's called for every row and heading. */
 /** The local calendar day of a timestamp. */
@@ -130,11 +130,15 @@ export async function withOffBalance(list: Account[]): Promise<Account[]> {
 export const unlistedOf = (accounts: Account[]): Record<string, number> =>
   Object.fromEntries(accounts.map((a) => [a.id, Number((a as any).balance_gap ?? 0)] as const).filter(([, g]) => Math.abs(g) >= 0.01));
 
+type Snaps = Map<string, { date: string; balance: number }[]>;
+/** An account's saved daily balances, signed like signedBalance (a card's off-balance plans taken off as they stood that day). */
+const snapsOf = (a: Account, snaps: Snaps) => (snaps.get(a.id) ?? []).map((x) => a.type === 'credit' ? { date: x.date, balance: round2(x.balance - offBalanceAt(a, x.date)) } : x);
+
 /**
  * The planned entries the bank has done without listing them yet, worked out once so every view agrees, and
  * a balance on a day that leaves out the ones from that day on (they hadn't happened yet).
  */
-function unlistedNow(plan: (from: string, to: string) => PlannedItem[], posted: PostedTxn[], planAccounts: Account[], now: string) {
+function unlistedNow(plan: (from: string, to: string) => PlannedItem[], posted: PostedTxn[], planAccounts: Account[], now: string, snaps: Snaps, before: string) {
   const unlisted = unlistedOf(planAccounts);
   const matched = Object.keys(unlisted).length ? buildWeek({
     weekStart: addDays(now, -10), days: 12, today: now, planned: plan(addDays(now, -10), addDays(now, 1)), actuals: posted, unlisted,
@@ -151,10 +155,17 @@ function unlistedNow(plan: (from: string, to: string) => PlannedItem[], posted: 
     const day = at ? localDay(at) : now;
     found.push({ key: `gap:${a.id}`, date: day > now ? now : day < addDays(now, -10) ? addDays(now, -10) : day, amount: rest, accountId: a.id, loose: true });
   }
-  /** What the bank held at the start of `d` (its balance less listed transactions and these entries from then). */
-  const startOf = (a: Account, d: string) => round2(balanceAt(signedBalance(a), posted.filter((t) => t.accountId === a.id && t.date <= now), d)
-    - found.filter((u) => u.accountId === a.id && u.date >= d && u.date <= now).reduce((x, u) => x + u.amount, 0));
-  return { unlisted, keys: matched.map((u) => u.key), found, startOf };
+  /**
+   * What the bank held at the start of `d`: from the nearest balance the bank reported (a saved daily one before
+   * `before`, else today's), less or plus the listed transactions and these entries in between.
+   */
+  const moves = (a: Account) => [...posted.filter((t) => t.accountId === a.id), ...found.filter((u) => u.accountId === a.id)].filter((t) => t.date <= now);
+  const startOf = (a: Account, d: string) => balanceFrom(signedBalance(a), now, moves(a), snapsOf(a, snaps), d, before);
+  /** The same, with this period's unlisted entries left in, as worked back from today's balance (what buildWeek starts from). */
+  const balanceOn = (d: string, useSnaps = true) => Object.fromEntries(planAccounts.map((a) => [a.id, useSnaps
+    ? round2(startOf(a, d) + found.filter((u) => u.accountId === a.id && u.date >= d && u.date <= now).reduce((x, u) => x + u.amount, 0))
+    : balanceAt(signedBalance(a), posted.filter((t) => t.accountId === a.id && t.date <= now), d)]));
+  return { unlisted, keys: matched.map((u) => u.key), found, startOf, balanceOn };
 }
 
 export interface PlannerData {
@@ -181,18 +192,19 @@ export async function loadWeek(week: string, only: string | null): Promise<Plann
   const back = addDays(thisWeek, -56), aheadEnd = addDays(thisWeek, 49);
   const from = week < back ? week : back;
   const to = addDays(week > aheadEnd ? week : aheadEnd, 6);
-  const [recurring, entries, posted] = await Promise.all([
+  const [recurring, entries, posted, snaps] = await Promise.all([
     loadRecurring(), loadEntries(addDays(from, -31), addDays(to, 31)), loadPosted(ids, addDays(from, -4), addDays(to > now ? to : now, 4)),
+    loadSnapshots(ids, addDays(from, -31)),
   ]);
   // Planned items for a week: bills, income and one-offs.
   const plannedFor = (w: string, from = w) => expandPlan(recurring, entries, from, addDays(w, 6));
   // A week either side, for payments made a few days off their week.
   const nearbyFor = (w: string, end = addDays(w, 6)) => expandPlan(recurring, entries, addDays(w, -7), addDays(end, 7));
 
-  const balanceOn = (d: string) => Object.fromEntries(planAccounts.map((a) => [a.id, balanceAt(signedBalance(a), posted.filter((t) => t.accountId === a.id && t.date <= now), d)]));
   const shown = only ? planAccounts.filter((a) => a.id === only) : planAccounts;
   const shownIds = new Set(shown.map((a) => a.id));
-  const { unlisted, keys: unlistedKeys, found: unlistedAll, startOf } = unlistedNow((a, b) => expandPlan(recurring, entries, a, b), posted, planAccounts, now);
+  // Past weeks from the balances the bank reported back then; this week from today's.
+  const { unlisted, keys: unlistedKeys, found: unlistedAll, startOf, balanceOn } = unlistedNow((a, b) => expandPlan(recurring, entries, a, b), posted, planAccounts, now, snaps, thisWeek);
   const accountsFor = (bal: Record<string, number>) => planAccounts.map((a) => ({ id: a.id, name: a.name, startBalance: bal[a.id], buffer: Number(a.plan_buffer ?? 0) }));
 
   // Roll forward from this week: each week starts at the projected end of the one before.
@@ -253,17 +265,18 @@ export async function loadMonth(month: string, only: string | null): Promise<Mon
   const ids = planAccounts.map((a) => a.id);
   const first = month < cur ? month : cur, end = monthEnd(month);
   const stripFrom = addMonths(cur, -6), stripTo = monthEnd(addMonths(cur, 12));
-  const [recurring, entries, posted] = await Promise.all([
+  const [recurring, entries, posted, snaps] = await Promise.all([
     loadRecurring(), loadEntries(addDays(first < stripFrom ? first : stripFrom, -31), addDays(end > stripTo ? end : stripTo, 31)),
     ids.length ? loadPosted(ids, addDays(first < addDays(now, -10) ? first : addDays(now, -10), -4), addDays(end > now ? end : now, 4)) : Promise.resolve([] as PostedTxn[]),
+    loadSnapshots(ids, addDays(first, -31)),
   ]);
   const shown = only ? planAccounts.filter((a) => a.id === only) : planAccounts;
-  const { unlisted, keys: unlistedKeys, found: unlistedAll, startOf } = unlistedNow((a, b) => expandPlan(recurring, entries, a, b), posted, planAccounts, now);
+  const { unlisted, keys: unlistedKeys, found: unlistedAll, startOf, balanceOn } = unlistedNow((a, b) => expandPlan(recurring, entries, a, b), posted, planAccounts, now, snaps, mondayOf(now));
   // This month's plan reaches back 10 days for entries the bank may have done without listing them yet.
   const back10 = addDays(now, -10);
-  const balanceOn = (d: string) => Object.fromEntries(planAccounts.map((a) => [a.id, balanceAt(signedBalance(a), posted.filter((t) => t.accountId === a.id && t.date <= now), d)]));
   const days = (from: string, to: string) => Math.round((Date.parse(to) - Date.parse(from)) / 864e5) + 1;
-  let start = balanceOn(month <= cur ? month : cur);
+  // A past month from the balance the bank reported back then; this month from today's, so it ends at the bank's balance.
+  let start = balanceOn(month < cur ? month : cur, month < cur);
   if (month > cur) {
     // Carry the plan forward from the start of this month to the day before this one.
     const run = buildWeek({ weekStart: cur, days: days(cur, addDays(month, -1)), today: now, planned: expandPlan(recurring, entries, back10 < cur ? back10 : cur, addDays(month, -1)), actuals: posted, nearby: expandPlan(recurring, entries, addDays(cur, -7), addDays(month, 6)), unlisted, unlistedKeys, unlistedAll,
