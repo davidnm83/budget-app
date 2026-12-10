@@ -1,7 +1,9 @@
 // Money owed (IDEA-9): everyone who owes you or whom you owe, and for each person their history with a running
 // balance, their e-Transfer names (transactions with one are suggested as theirs, to add in a tap), and renaming
 // (to a name already used, the two become one). Lines are filed from a transaction, or added here.
-import { formatMoney, shortDate } from '@budget-app/core';
+import { categoryIcon, formatMoney, parseMoney, shortDate, toIsoDate } from '@budget-app/core';
+import { DateField } from '@/components/DateField';
+import { today } from '@/lib/plan';
 import { useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -15,7 +17,7 @@ import { Logo } from '@/components/Logo';
 import { PICTURE_HINT, pickPicture } from '@/lib/imageUpload';
 import { forgetKnown, knownMerchants } from '@/lib/known';
 import { customPicture, fillsCircle, merchantLogo, movePicture, savePicture, setPictureFill, useLogoVersion } from '@/lib/logos';
-import { fileOwed, loadOwed, loadPeople, personLines, personRecord, renamePerson, savePerson, suggestionsFor, type IouPerson, type Owed, type OwedLine, type Suggestion } from '@/lib/iou';
+import { fileOwed, undoWriteOff, writeOff, writeOffAccount, loadOwed, loadPeople, personLines, personRecord, renamePerson, savePerson, suggestionsFor, type IouPerson, type Owed, type OwedLine, type Suggestion } from '@/lib/iou';
 import { PAGE_MAX, UNDER_BAR } from '@/lib/layout';
 import { usePullRefresh } from '@/lib/pullRefresh';
 import { supabase } from '@/lib/supabase';
@@ -49,7 +51,7 @@ export default function OwedPage() {
   // Everyone: with lines (from loadOwed), and saved people with none yet.
   const rows = useMemo(() => {
     const list = [...(owed ?? [])];
-    for (const p of people) if (!list.some((o) => o.person === p.name)) list.push({ person: p.name, balance: 0, count: 0, first: '', last: '', ids: [] });
+    for (const p of people) if (!list.some((o) => o.person === p.name)) list.push({ person: p.name, balance: 0, count: 0, first: '', last: '', ids: [], writtenOff: 0 });
     return list;
   }, [owed, people]);
   const active = rows.filter((o) => Math.abs(o.balance) >= 0.01), settled = rows.filter((o) => Math.abs(o.balance) < 0.01);
@@ -67,6 +69,9 @@ export default function OwedPage() {
           <View style={styles.tiles}>
             <Tile t={t} label="Owed to you" value={formatMoney(toYou)} sub={`${active.filter((o) => o.balance > 0).length} people`} />
             <Tile t={t} label="You owe" value={formatMoney(fromYou)} sub={`${active.filter((o) => o.balance < 0).length} people`} color={fromYou >= 0.01 ? t.danger : undefined} />
+            {rows.some((o) => o.writtenOff > 0) && (
+              <Tile t={t} label="Written off" value={formatMoney(rows.reduce((x, o) => x + o.writtenOff, 0))} sub="counted as your spending" />
+            )}
           </View>
         )}
         {[...active, ...settled].map((o) => (
@@ -78,7 +83,7 @@ export default function OwedPage() {
                   <Text style={{ color: t.text, fontWeight: '600', flex: 1 }} numberOfLines={1}>{o.person}</Text>
                   <Text style={{ color: o.balance < -0.004 ? t.danger : Math.abs(o.balance) < 0.01 ? t.muted : t.text, fontVariant: ['tabular-nums'] }}>{owesText(o.balance)}</Text>
                 </View>
-                <Text style={{ color: t.muted, fontSize: 12 }}>{o.count ? `${o.count} ${o.count === 1 ? 'line' : 'lines'} · last ${shortDate(o.last)} ${o.last.slice(0, 4)}` : 'No lines yet'}</Text>
+                <Text style={{ color: t.muted, fontSize: 12 }}>{o.count ? `${o.count} ${o.count === 1 ? 'line' : 'lines'} · last ${shortDate(o.last)} ${o.last.slice(0, 4)}` : 'No lines yet'}{o.writtenOff > 0 ? ` · ${formatMoney(o.writtenOff)} written off` : ''}</Text>
               </View>
             </Card>
           </Pressable>
@@ -175,10 +180,15 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
   const seen = useMemo(() => [...new Set((lines ?? []).filter((l) => l.amount > 0 && !l.split).map((l) => l.text.trim()).filter(Boolean))]
     .filter((x) => !person?.matches.some((m) => x.toLowerCase().includes(m.toLowerCase()))).slice(0, 6), [lines, person]);
   const balance = lines?.length ? lines[lines.length - 1].balance : 0;
+  const writtenOff = (lines ?? []).filter((l) => l.writeOff).reduce((x, l) => x + l.amount, 0);
+  const [writing, setWriting] = useState(false);
+  const undo = (id: string) => run(async () => { await undoWriteOff(id); reload(); }, 'Write-off undone');
 
   return (
     <Sheet title={name} dirty={newName.trim() !== name || !!match.trim()} onClose={onClose}>
       <Text style={{ color: balance < -0.004 ? t.danger : t.text, fontSize: 20, fontWeight: '700' }}>{name} {owesText(balance)}</Text>
+      {writtenOff > 0 && <Text style={{ color: t.muted }}>{formatMoney(writtenOff)} written off (counted as your spending)</Text>}
+      {balance > 0.004 && <Button title="Won't be paid back" kind="plain" disabled={busy} onPress={() => setWriting(true)} />}
       {!!error && <Text style={{ color: t.danger }}>{error}</Text>}
 
       {sugg.length > 0 && (
@@ -202,10 +212,11 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
           : [...lines].reverse().map((l, i) => (
             <Pressable key={`${l.txnId}${i}`} onPress={() => setEditing(l.txnId)} style={({ hovered }: any) => [styles.line, { borderColor: t.line }, hovered && { opacity: 0.75 }]}>
               <View style={{ flex: 1 }}>
-                <Text style={{ color: t.text }} numberOfLines={1}>{l.text}{l.split ? ' (their part)' : ''}</Text>
+                <Text style={{ color: t.text }} numberOfLines={1}>{l.writeOff ? 'Written off' : l.text}{l.split ? ' (their part)' : ''}</Text>
                 <Text style={{ color: t.muted, fontSize: 12 }}>{shortDate(l.date)} {l.date.slice(0, 4)} · then {owesText(l.balance)}</Text>
               </View>
-              <Text style={{ color: l.owed < 0 ? t.positive : t.text, fontVariant: ['tabular-nums'] }}>{l.owed > 0 ? '+' : ''}{formatMoney(l.owed)}</Text>
+              <Text style={{ color: l.writeOff ? t.muted : l.owed < 0 ? t.positive : t.text, fontVariant: ['tabular-nums'] }}>{l.owed > 0 ? '+' : ''}{formatMoney(l.owed)}</Text>
+              {l.writeOff && <Chip label="Undo" onPress={() => undo(l.txnId)} />}
             </Pressable>
           ))}
         <Button title="Add a transaction" kind="plain" disabled={busy} onPress={openPicker} />
@@ -244,6 +255,7 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
         </View>
       </Field>
 
+      {writing && <WriteOffSheet t={t} person={name} owed={balance} onClose={() => setWriting(false)} onDone={() => { setWriting(false); reload(); }} />}
       <SinglePicker visible={!!merchants} title="Use a merchant's picture" placeholder="Search merchants" items={merchants ?? []} selected={null}
         onClose={() => setMerchants(null)} onPick={(m) => { setMerchants(null); const uri = merchantLogo(m, lv); if (uri) run(() => savePicture(picKey(name), uri)); }} />
       <SinglePicker visible={picking} title={`Add to ${name}`} placeholder="Search transactions" items={recent} selected={null}
@@ -253,6 +265,61 @@ function PersonSheet({ t, name, names, onRenamed, onChanged, onClose }: { t: The
           <TransactionEditor key={editing} id={editing} onOpen={setEditing} onDone={() => { setEditing(null); reload(); }} />
         </Sheet>
       )}
+    </Sheet>
+  );
+}
+
+/** "Won't be paid back": how much, the spending category it counts under, and the date. */
+function WriteOffSheet({ t, person, owed, onClose, onDone }: { t: Theme; person: string; owed: number; onClose: () => void; onDone: () => void }) {
+  const [amount, setAmount] = useState(owed.toFixed(2));
+  const [date, setDate] = useState(today());
+  const [note, setNote] = useState('');
+  const [cats, setCats] = useState<{ id: string; name: string; icon: string | null; group_name: string | null }[]>([]);
+  const [categoryId, setCategoryId] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
+  useEffect(() => {
+    supabase.from('categories').select('id, name, icon, group_name, kind').eq('kind', 'expense').order('sort').then(({ data }) => {
+      const list = (data ?? []) as any[];
+      setCats(list);
+      setCategoryId((c) => c ?? list.find((x) => /gift/i.test(x.name))?.id ?? null);
+    });
+  }, []);
+  const cat = cats.find((c) => c.id === categoryId);
+  const save = async () => {
+    const a = parseMoney(amount), d = toIsoDate(date);
+    if (!(a > 0)) { setError('Enter the amount.'); return; }
+    if (a > owed + 0.004) { setError(`${person} owes you ${formatMoney(owed)}; write off that or less.`); return; }
+    if (!categoryId) { setError('Choose the category it counts under.'); return; }
+    if (!d) { setError('That date isn’t a date.'); return; }
+    setBusy(true); setError('');
+    try {
+      const acct = await writeOffAccount(person);
+      if (!acct) throw new Error('Add an account first.');
+      await writeOff(person, a, categoryId, d, acct, note);
+      toast('Written off'); onDone();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Sheet title="Won't be paid back" dirty onClose={onClose} footer={<Button title="Write off" onPress={save} busy={busy} />}>
+      <Text style={{ color: t.muted }}>It comes off what {person} owes and counts as your spending in the category you choose, on the date below. You can undo it from their history.</Text>
+      <View style={{ flexDirection: 'row', gap: 12 }}>
+        <View style={{ flex: 1 }}><Field t={t} label="Amount"><TextInput value={amount} onChangeText={setAmount} keyboardType="decimal-pad" style={input} /></Field></View>
+        <View style={{ flex: 1 }}><Field t={t} label="Date"><DateField value={date} onChange={setDate} /></Field></View>
+      </View>
+      <Field t={t} label="Counts as">
+        <Pressable onPress={() => setPicking(true)} style={[input, { flexDirection: 'row', alignItems: 'center' }]}>
+          <Text style={{ color: cat ? t.text : t.muted, flex: 1 }} numberOfLines={1}>{cat ? `${categoryIcon(cat.name, cat.icon)}  ${cat.name}` : 'Choose a category'}</Text>
+        </Pressable>
+      </Field>
+      <Field t={t} label="Note (optional)"><TextInput value={note} onChangeText={setNote} placeholder="e.g. Birthday" placeholderTextColor={t.muted} style={input} /></Field>
+      {!!error && <Text style={{ color: t.danger }}>{error}</Text>}
+      <SinglePicker visible={picking} title="Counts as" selected={categoryId} onClose={() => setPicking(false)}
+        items={cats.map((c) => ({ id: c.id, label: `${categoryIcon(c.name, c.icon)}  ${c.name}`, group: c.group_name ?? undefined }))}
+        onPick={(id) => { setCategoryId(id); setPicking(false); }} />
     </Sheet>
   );
 }

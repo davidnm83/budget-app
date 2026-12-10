@@ -7,7 +7,10 @@ import { supabase } from './supabase';
 
 export const OWED_CATEGORY = 'Money owed';
 
-export interface Owed { person: string; balance: number; count: number; first: string; last: string; ids: string[] }
+export interface Owed { person: string; balance: number; count: number; first: string; last: string; ids: string[]; /** Written off (not expected back; counted as your spending). */ writtenOff: number }
+
+/** A write-off is a $0.00 transaction (import_id "writeoff:…") with two parts: the amount as spending in a category you pick, and the same amount back under Money owed with the person. */
+export const isWriteOff = (importId: string | null | undefined) => !!importId?.startsWith('writeoff:');
 
 /** The "Money owed" category, made the first time it's needed. */
 export async function owedCategory(): Promise<string> {
@@ -23,7 +26,7 @@ export async function owedCategory(): Promise<string> {
 export async function loadOwed(): Promise<Owed[]> {
   const { data: cat } = await supabase.from('categories').select('id').eq('name', OWED_CATEGORY).maybeSingle();
   if (!cat) return [];
-  const rows: { id: string; date: string; person: string; amount: number }[] = [];
+  const rows: { id: string; date: string; person: string; amount: number; off?: boolean }[] = [];
   for (let p = 0; p < 10; p++) {
     const { data, error } = await supabase.from('transactions').select('id, date, iou_person, amount').eq('category_id', cat.id).not('iou_person', 'is', null).order('date').range(p * 1000, p * 1000 + 999);
     if (error) return [];
@@ -31,15 +34,16 @@ export async function loadOwed(): Promise<Owed[]> {
     if (!data || data.length < 1000) break;
   }
   for (let p = 0; p < 10; p++) {
-    const { data, error } = await supabase.from('transaction_splits').select('transaction_id, iou_person, amount, transactions(date)').eq('category_id', cat.id).not('iou_person', 'is', null).order('id').range(p * 1000, p * 1000 + 999);
+    const { data, error } = await supabase.from('transaction_splits').select('transaction_id, iou_person, amount, transactions(date, import_id)').eq('category_id', cat.id).not('iou_person', 'is', null).order('id').range(p * 1000, p * 1000 + 999);
     if (error) return [];
-    rows.push(...((data ?? []) as any[]).map((r) => ({ id: r.transaction_id, date: r.transactions?.date ?? '', person: r.iou_person, amount: Number(r.amount) })));
+    rows.push(...((data ?? []) as any[]).map((r) => ({ id: r.transaction_id, date: r.transactions?.date ?? '', person: r.iou_person, amount: Number(r.amount), off: isWriteOff(r.transactions?.import_id) })));
     if (!data || data.length < 1000) break;
   }
   const by = new Map<string, Owed>();
   for (const r of rows) {
-    const o = by.get(r.person) ?? { person: r.person, balance: 0, count: 0, first: r.date, last: r.date, ids: [] };
-    o.balance = round2(o.balance - r.amount); o.count++; o.last = r.date > o.last ? r.date : o.last; o.first = r.date && r.date < o.first ? r.date : o.first; o.ids.push(r.id);
+    const o = by.get(r.person) ?? { person: r.person, balance: 0, count: 0, first: r.date, last: r.date, ids: [], writtenOff: 0 };
+    o.balance = round2(o.balance - r.amount);
+    if (r.off) o.writtenOff = round2(o.writtenOff + r.amount); o.count++; o.last = r.date > o.last ? r.date : o.last; o.first = r.date && r.date < o.first ? r.date : o.first; o.ids.push(r.id);
     by.set(r.person, o);
   }
   return [...by.values()].sort((a, b) => (Math.abs(b.balance) >= 0.01 ? 1 : 0) - (Math.abs(a.balance) >= 0.01 ? 1 : 0) || Math.abs(b.balance) - Math.abs(a.balance));
@@ -78,20 +82,20 @@ export async function renamePerson(from: string, to: string): Promise<void> {
 }
 
 /** A line of a person's money owed: a transaction all of which is theirs, or their part of a split. `owed` is what it adds to what they owe you. */
-export interface OwedLine { txnId: string; date: string; text: string; amount: number; owed: number; split: boolean; balance: number }
+export interface OwedLine { txnId: string; date: string; text: string; amount: number; owed: number; split: boolean; balance: number; writeOff: boolean }
 
 /** A person's lines, oldest first, with what they owed after each (a running balance). */
 export async function personLines(name: string): Promise<OwedLine[]> {
   const text = (t: any) => (t?.merchant || t?.name || '') as string;
   const [whole, parts] = await Promise.all([
     supabase.from('transactions').select('id, date, amount, merchant, name').eq('iou_person', name).eq('pending', false).limit(2000),
-    supabase.from('transaction_splits').select('transaction_id, amount, transactions(date, merchant, name, pending)').eq('iou_person', name).limit(2000),
+    supabase.from('transaction_splits').select('transaction_id, amount, transactions(date, merchant, name, pending, import_id)').eq('iou_person', name).limit(2000),
   ]);
   if (whole.error) throw new Error(whole.error.message);
   const lines = [
-    ...((whole.data ?? []) as any[]).map((t) => ({ txnId: t.id, date: t.date, text: text(t), amount: Number(t.amount), split: false })),
+    ...((whole.data ?? []) as any[]).map((t) => ({ txnId: t.id, date: t.date, text: text(t), amount: Number(t.amount), split: false, writeOff: false })),
     ...((parts.data ?? []) as any[]).filter((p) => p.transactions && !p.transactions.pending)
-      .map((p) => ({ txnId: p.transaction_id, date: p.transactions.date, text: text(p.transactions), amount: Number(p.amount), split: true })),
+      .map((p) => ({ txnId: p.transaction_id, date: p.transactions.date, text: text(p.transactions), amount: Number(p.amount), split: !isWriteOff(p.transactions.import_id), writeOff: isWriteOff(p.transactions.import_id) })),
   ].sort((a, b) => a.date.localeCompare(b.date));
   let balance = 0;
   return lines.map((l) => { balance = round2(balance - l.amount); return { ...l, owed: round2(-l.amount), balance }; });
@@ -119,4 +123,42 @@ export async function fileOwed(txnId: string, person: string): Promise<void> {
   const cat = await owedCategory();
   const { error } = await supabase.from('transactions').update({ category_id: cat, category_source: 'manual', is_transfer: true, iou_person: person }).eq('id', txnId);
   if (error) throw new Error(error.message);
+}
+
+/**
+ * Writes off what someone owes you (not expected back): a $0.00 transaction on `accountId` with the amount as spending
+ * under `categoryId` and the same back under Money owed with the person, so their balance drops and your budget shows it.
+ */
+export async function writeOff(person: string, amount: number, categoryId: string, date: string, accountId: string, note?: string): Promise<void> {
+  if (!(amount > 0)) throw new Error('Enter the amount to write off.');
+  const owed = await owedCategory();
+  const a = round2(amount);
+  const t = await supabase.from('transactions').insert({
+    account_id: accountId, date, amount: 0, name: `Written off · ${person}`, merchant: person, category_id: null, category_source: 'manual',
+    reviewed: true, reviewed_at: new Date().toISOString(), notes: note?.trim() || null, import_id: `writeoff:${crypto.randomUUID()}`,
+  }).select('id').single();
+  if (t.error) throw new Error(t.error.message);
+  const parts = await supabase.from('transaction_splits').insert([
+    { transaction_id: t.data!.id, category_id: categoryId, amount: -a, notes: `Written off: ${person}` },
+    { transaction_id: t.data!.id, category_id: owed, amount: a, iou_person: person },
+  ]);
+  if (parts.error) { await supabase.from('transactions').delete().eq('id', t.data!.id); throw new Error(parts.error.message); }
+}
+
+/** Undoes a write-off: its transaction (and both parts) go. */
+export async function undoWriteOff(txnId: string): Promise<void> {
+  const { error } = await supabase.from('transactions').delete().eq('id', txnId).like('import_id', 'writeoff:%');
+  if (error) throw new Error(error.message);
+}
+
+/** The account a person's write-off sits on ($0.00, so its balance doesn't change): the one their latest line is on, else your first everyday account. */
+export async function writeOffAccount(person: string): Promise<string | null> {
+  const { data } = await supabase.from('transactions').select('account_id').eq('iou_person', person).order('date', { ascending: false }).limit(1);
+  if (data?.[0]?.account_id) return data[0].account_id;
+  const s = await supabase.from('transaction_splits').select('transactions(account_id, date)').eq('iou_person', person).limit(50);
+  const fromSplit = ((s.data ?? []) as any[]).map((r) => r.transactions).filter(Boolean).sort((x, y) => y.date.localeCompare(x.date))[0]?.account_id;
+  if (fromSplit) return fromSplit;
+  const acc = await supabase.from('accounts').select('id, type').eq('is_hidden', false).order('created_at').limit(50);
+  const list = (acc.data ?? []) as any[];
+  return (list.find((x) => x.type === 'depository') ?? list[0])?.id ?? null;
 }
