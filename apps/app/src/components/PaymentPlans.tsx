@@ -13,6 +13,7 @@ import { closePlan, createPlan, deletePlan, setInstalment, setPlanCredit, update
 import { today } from '@/lib/plan';
 import { afterClose } from '@/lib/useBackToClose';
 import { supabase } from '@/lib/supabase';
+import { loadMinimums } from '@/lib/cardMinimums';
 import { useTheme, type Theme } from '@/lib/theme';
 import { toast } from '@/lib/toast';
 import type { Account } from '@/lib/types';
@@ -75,25 +76,59 @@ function PlanDuplicates({ t, plans, name, onChanged }: { t: Theme; plans: CardPl
 }
 
 /** The list on the Credit cards page. */
-export function PlansCard({ t, plans, accounts, onChanged }: { t: Theme; plans: CardPlan[]; accounts: Account[]; onChanged: () => void }) {
+/** How a list of payment plans is laid out (the widget's settings). */
+export interface PlanView {
+  /** next payment first, ending soonest, most left to pay, biggest monthly payment, or by name. */
+  sort?: 'next' | 'ends' | 'left' | 'monthly' | 'name';
+  /** Under a heading per card, each with its monthly total. */
+  byCard?: boolean;
+  /** Only these cards. */
+  cards?: string[];
+}
+export const PLAN_SORTS: { key: NonNullable<PlanView['sort']>; label: string }[] = [
+  { key: 'next', label: 'Next payment' }, { key: 'ends', label: 'Ends soonest' }, { key: 'left', label: 'Most left' }, { key: 'monthly', label: 'Biggest monthly' }, { key: 'name', label: 'Name' },
+];
+
+export function PlansCard({ t, plans: all, accounts, onChanged, view, accountId }: {
+  t: Theme; plans: CardPlan[]; accounts: Account[]; onChanged: () => void; view?: PlanView;
+  /** One card's plans (its account sheet): no card names, and new plans start on it. */
+  accountId?: string;
+}) {
   const [form, setForm] = useState<{ plan?: CardPlan; seed?: PlanSeed } | null>(null);
   const [open, setOpen] = useState<CardPlan | null>(null);
   const [showDone, setShowDone] = useState(false);
   const now = today();
-  const rows = plans.map((p) => ({ p, g: planProgress(p, now) }));
+  const plans = accountId ? all.filter((p) => p.accountId === accountId) : view?.cards?.length ? all.filter((p) => view.cards!.includes(p.accountId ?? '')) : all;
+  const sort = view?.sort ?? 'next';
+  const key = (r: { p: CardPlan; g: ReturnType<typeof planProgress> }): number | string =>
+    sort === 'ends' ? r.g.endDate : sort === 'left' ? -r.g.left : sort === 'monthly' ? -r.g.monthly : sort === 'name' ? r.p.description.toLowerCase() : r.g.next?.date ?? '9999';
+  const rows = plans.map((p) => ({ p, g: planProgress(p, now) }))
+    .sort((a, b) => (Number(a.g.finished) - Number(b.g.finished)) || (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
   const active = rows.filter((r) => !r.g.finished), finished = rows.filter((r) => r.g.finished);
   const name = (id: string | null) => accounts.find((a) => a.id === id)?.name ?? '';
+  const byCard = !!view?.byCard && !accountId;
+  const shown = showDone ? rows : active;
+  // With headings: the cards in the order their first plan comes in the sort.
+  const groups = byCard ? [...new Set(shown.map((r) => r.p.accountId ?? ''))].map((id) => ({ id, rows: shown.filter((r) => (r.p.accountId ?? '') === id) })) : [{ id: '', rows: shown }];
   const cards = accounts.filter((a) => a.type === 'credit');
   const monthly = active.reduce((s, r) => s + r.g.monthly, 0), left = active.reduce((s, r) => s + r.g.left, 0);
   return (
     <Card style={{ gap: 10 }}>
       <View style={styles.between}>
         <Text style={{ color: t.muted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5 }}>PAYMENT PLANS</Text>
-        {cards.length > 0 && <Pressable onPress={() => setForm({})} hitSlop={8} accessibilityLabel="Add a payment plan"><Text style={{ color: t.accent, fontSize: 13, fontWeight: '600' }}>Add a plan</Text></Pressable>}
+        {cards.length > 0 && <Pressable onPress={() => setForm(accountId ? { seed: { accountId } } : {})} hitSlop={8} accessibilityLabel="Add a payment plan"><Text style={{ color: t.accent, fontSize: 13, fontWeight: '600' }}>Add a plan</Text></Pressable>}
       </View>
       {!plans.length && <Text style={{ color: t.muted, fontSize: 13 }}>A purchase you’re paying off in monthly instalments on a card. Add one here (including plans that already started), or from the purchase itself: open the transaction and choose “Put on a payment plan”.</Text>}
       {active.length > 0 && <Text style={{ color: t.text }}>{money0(monthly)} a month across {active.length} plan{active.length === 1 ? '' : 's'} · {money0(left)} still to come</Text>}
-      {(showDone ? rows : active).map(({ p, g }) => (
+      {groups.map((grp) => (
+        <View key={grp.id || 'all'} style={{ gap: 10 }}>
+          {byCard && (
+            <View style={[styles.between, { paddingTop: 6 }]}>
+              <Text style={{ color: t.text, fontWeight: '700', fontSize: 13 }}>{name(grp.id) || 'No card'}</Text>
+              <Text style={{ color: t.muted, fontSize: 12 }}>{money0(grp.rows.filter((r) => !r.g.finished).reduce((x, r) => x + r.g.monthly, 0))} a month · {money0(grp.rows.reduce((x, r) => x + r.g.left, 0))} left</Text>
+            </View>
+          )}
+          {grp.rows.map(({ p, g }) => (
         <Pressable key={p.id} onPress={() => setOpen(p)} style={({ pressed, hovered }: any) => [{ gap: 4, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: t.line }, (pressed || hovered) && { opacity: 0.75 }]}>
           <View style={styles.between}>
             <Text style={{ color: t.text, fontWeight: '600', flex: 1 }} numberOfLines={1}>{p.description}</Text>
@@ -101,9 +136,11 @@ export function PlansCard({ t, plans, accounts, onChanged }: { t: Theme; plans: 
           </View>
           <Bar value={g.paid} max={p.principal} color={t.accent} height={6} />
           <Text style={{ color: t.muted, fontSize: 12 }}>
-            {name(p.accountId)} · {g.finished ? `finished ${shortDate(g.endDate)}` : `${g.done} of ${g.count} · ${formatMoney(g.monthly)} a month · next ${shortDate(g.next!.date)} · ends ${shortDate(g.endDate)}`}
+            {[byCard || accountId ? '' : name(p.accountId), g.finished ? `finished ${shortDate(g.endDate)}` : `${g.done} of ${g.count} · ${formatMoney(g.monthly)} a month · next ${shortDate(g.next!.date)} · ends ${shortDate(g.endDate)}`].filter(Boolean).join(' · ')}
           </Text>
         </Pressable>
+          ))}
+        </View>
       ))}
       <PlanDuplicates t={t} plans={plans} name={name} onChanged={onChanged} />
       {finished.length > 0 && <Pressable onPress={() => setShowDone(!showDone)} hitSlop={6}><Text style={{ color: t.accent, fontSize: 12 }}>{showDone ? 'Hide' : 'Show'} {finished.length} finished</Text></Pressable>}
@@ -312,7 +349,10 @@ export function PlanForm({ plan, seed, accounts, onClose, onSaved }: { plan?: Ca
   const closeDay = cards.find((a) => a.id === accountId)?.statement_day ?? null;
   const setUpOn = setUp ? toIsoDate(setUp) : null;
   const p = parseMoney(amount), n = Math.round(Number(months)), f = fee.trim() ? parseMoney(fee) : 0, r = apr.trim() ? Number(apr) : 0, mf = monthlyFee.trim() ? parseMoney(monthlyFee) : 0;
-  const d = closeDay && setUpOn ? firstStatementOn(setUpOn, closeDay) : toIsoDate(start);
+  // A bank that puts the closing day's purchases on the next statement starts a plan set up that day a statement later.
+  const [nextOnClose, setNextOnClose] = useState(false);
+  useEffect(() => { if (accountId) loadMinimums().then((m) => setNextOnClose(!!m.get(accountId)?.closeDayNext)).catch(() => {}); }, [accountId]);
+  const d = closeDay && setUpOn ? firstStatementOn(nextOnClose ? addDays(setUpOn, 1) : setUpOn, closeDay) : toIsoDate(start);
   const good = !isNaN(p) && p > 0 && n >= 1 && n <= 120 && !isNaN(f) && f >= 0 && !isNaN(r) && r >= 0 && !isNaN(mf) && mf >= 0 && !!d;
   const draft = useMemo(() => (good ? { id: 'draft', description, principal: Math.abs(p), months: n, startDate: d as string, setupFee: f, apr: r, monthlyFee: mf } : null), [good, description, p, n, d, f, r, mf]);
   const schedule = draft ? planSchedule(draft) : [];

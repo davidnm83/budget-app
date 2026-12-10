@@ -35,8 +35,9 @@ import { Bar, Button, Chip, Segmented } from '@/components/ui';
 import { mergeAccounts } from '@/lib/mergeAccounts';
 import { loadEntries, loadRecurring, loadSnapshots, today } from '@/lib/plan';
 import { loadPlans, type CardPlan } from '@/lib/paymentPlans';
-import { loadMinimums, type CardMinimum } from '@/lib/cardMinimums';
+import { loadMinimums, onStatementDays, setCloseDayNext, type CardMinimum } from '@/lib/cardMinimums';
 import { MinimumCheckSheet, MinimumLine } from '@/components/CardMinimum';
+import { PlansCard } from '@/components/PaymentPlans';
 import { supabase } from '@/lib/supabase';
 import { useTheme, type Theme } from '@/lib/theme';
 import { accountHistory, bankBalance, followsSnapshots, signedBalance, type Account, type Snapshot } from '@/lib/types';
@@ -123,7 +124,7 @@ export function AccountSheet({ account, accounts, onClose, onChanged }: {
             {history == null ? <Text style={{ color: t.muted }}>Loading…</Text> : (
               <>
                 {account.type === 'loan' && <LoanBlock t={t} a={account} txns={history} />}
-                {account.type === 'credit' && <CardBlock t={t} a={account} txns={history} onSetUp={() => setTab('details')} />}
+                {account.type === 'credit' && <CardBlock t={t} a={account} accounts={accounts} txns={history} onSetUp={() => setTab('details')} />}
                 {account.type === 'depository' && <CashBlock t={t} a={account} txns={history} onClose={onClose}
                   onMonth={(m) => showTxns({ title: `${account.name} · ${monthName(m)}`, from: m, to: monthEnd(m), accountIds: [account.id] })} />}
                 {account.current_balance != null && (history.length > 0 || snaps.length > 0) && (
@@ -240,7 +241,7 @@ export function LoanBlock({ t, a, txns }: { t: Theme; a: Account; txns: Txn[] })
 }
 
 /** Credit cards: statement and due date, interest estimate, utilisation. */
-export function CardBlock({ t, a, txns, onSetUp }: { t: Theme; a: Account; txns: Txn[]; onSetUp: () => void }) {
+export function CardBlock({ t, a, accounts, txns, onSetUp }: { t: Theme; a: Account; accounts?: Account[]; txns: Txn[]; onSetUp: () => void }) {
   // Owed in all (utilisation and the header); the statement is worked out from the bank's own balance.
   const owed = Math.max(0, -signedBalance(a));
   const bankOwed = Math.max(0, -bankBalance(a));
@@ -249,6 +250,7 @@ export function CardBlock({ t, a, txns, onSetUp }: { t: Theme; a: Account; txns:
   const [minimum, setMinimum] = useState<CardMinimum>({ rule: null, checks: [] });
   const cycle = set ? cardCycle(today(), a.statement_day!, a.due_day!, !!minimum.mondays) : null;
   const [plans, setPlans] = useState<CardPlan[]>([]);
+  const [plansAgain, setPlansAgain] = useState(0);
   const [transfers, setTransfers] = useState<CardTransfer[]>([]);
   const [checking, setChecking] = useState(false);
   const loadMinimum = () => loadMinimums().then((m) => setMinimum(m.get(a.id) ?? { rule: null, checks: [] }));
@@ -257,13 +259,20 @@ export function CardBlock({ t, a, txns, onSetUp }: { t: Theme; a: Account; txns:
     loadPlans().then((ps) => setPlans(ps.filter((p) => p.accountId === a.id))).catch(() => {});
     loadTransfers().then((l) => setTransfers(l.filter((x) => x.toAccountId === a.id && !x.closedOn))).catch(() => {});
   }, [a.id]);
+  useEffect(() => { if (plansAgain) loadPlans().then((ps) => setPlans(ps.filter((p) => p.accountId === a.id))).catch(() => {}); }, [plansAgain]);
   const tr = cycle ? transfersOnStatement(transfers, owed, cycle.lastClose, today()) : null;
-  const st = cycle ? cardStatement(bankOwed, txns, cycle.lastClose, cycle.cycleDays, a.apr ?? null, plans, tr!, minimum.rule ?? undefined, cycle.prevClose, statedBalance(minimum.checks, cycle.lastClose), a.kind === 'manual') : null;
+  // With the dates statements go by (a bank may put the closing day's purchases on the next statement).
+  const view = onStatementDays(a.statement_day, minimum, txns, plans);
+  const statementWith = (v: typeof view, stated = statedBalance(minimum.checks, cycle!.lastClose)) => cardStatement(bankOwed, v.txns, cycle!.lastClose, cycle!.cycleDays, a.apr ?? null, v.plans, tr!, minimum.rule ?? undefined, cycle!.prevClose, stated, a.kind === 'manual');
+  const st = cycle ? statementWith(view) : null;
+  // Worked out both ways (without a figure entered), to tell from a statement you check which way this bank does it.
+  const worked = cycle ? statementWith(view, null) : null;
+  const other = cycle ? statementWith(onStatementDays(a.statement_day, minimum, txns, plans, !minimum.closeDayNext), null) : null;
   // What the left-to-pay is made of: payment plan instalments billed on this statement, and an estimate of
   // the minimum (on the whole statement, balance transfers included), less what's been paid since.
   const prevClose = cycle ? cycle.prevClose : null;
   // The instalments as the bank bills them (a plan's one-time fee is a charge of its own, with the interest and fees).
-  const billed = cycle ? plansOnStatement(plans, prevClose!, cycle.lastClose, txns) : null;
+  const billed = cycle ? plansOnStatement(view.plans, prevClose!, cycle.lastClose, view.txns) : null;
   const onPlans = billed?.instalments ?? 0;
   const minLeft = st?.minimumLeft ?? 0;
   const offBalance = a.off_balance ?? 0;
@@ -308,10 +317,12 @@ export function CardBlock({ t, a, txns, onSetUp }: { t: Theme; a: Account; txns:
             <Text style={{ color: t.muted, fontSize: 12 }}>Estimate: daily interest on what's left plus about half of this cycle's spending, for one cycle. Your statement is the final word.</Text>
             <MinimumLine t={t} had={minimum} onCheck={() => setChecking(true)} />
             {checking && <MinimumCheckSheet t={t} accountId={a.id} had={minimum} onClose={() => setChecking(false)} onSaved={loadMinimum}
-              initial={{ close: cycle.lastClose, balance: st.balanceAtClose ?? st.statementOwed + (tr?.held ?? 0), charges: statementCharges(txns, prevClose!, cycle.lastClose) + (billed?.fees ?? 0), plans: billed?.instalments ?? 0 }} />}
+              initial={{ close: cycle.lastClose, balance: st.balanceAtClose ?? st.statementOwed + (tr?.held ?? 0), charges: statementCharges(view.txns, prevClose!, cycle.lastClose) + (billed?.fees ?? 0), plans: billed?.instalments ?? 0 }}
+              closeDay={{ on: !!minimum.closeDayNext, statementDay: a.statement_day!, now: worked ? [worked.balanceAtClose, worked.statementOwed] : [], other: other ? [other.balanceAtClose, other.statementOwed] : [] }} />}
           </>
         )}
       </Section>
+      {accounts && <PlansCard t={t} plans={plans} accounts={accounts} accountId={a.id} view={{ sort: 'next' }} onChanged={() => setPlansAgain((n) => n + 1)} />}
     </>
   );
 }
@@ -419,7 +430,8 @@ function DetailsTab({ t, account, accounts, onChanged, onClose }: { t: Theme; ac
   };
   // Some banks (TD) close on the Monday when the closing day falls on a weekend; read with the card's minimum rule.
   const [mondays, setMondays] = useState(false);
-  useEffect(() => { if (account.type === 'credit') loadMinimums().then((m) => setMondays(!!m.get(account.id)?.mondays)); }, [account.id]);
+  const [closeNext, setCloseNext] = useState(false);
+  useEffect(() => { if (account.type === 'credit') loadMinimums().then((m) => { setMondays(!!m.get(account.id)?.mondays); setCloseNext(!!m.get(account.id)?.closeDayNext); }); }, [account.id]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [payMatch, setPayMatch] = useState(account.loan_payment_match ?? '');
@@ -534,6 +546,18 @@ function DetailsTab({ t, account, accounts, onChanged, onClose }: { t: Theme; ac
             <Text style={{ color: t.text, flex: 1, fontSize: 14 }}>When that day is a Saturday or Sunday, the statement closes on the Monday</Text>
             <Switch value={mondays} onValueChange={(v) => { setMondays(v); save({ close_weekend_monday: v }, v ? 'Weekend closes move to the Monday.' : 'Statements close on the day itself.', 'weekend'); }} accessibilityLabel="Weekend closes move to the Monday" />
           </View>
+          <View style={styles.between}>
+            <Text style={{ color: t.text, flex: 1, fontSize: 14 }}>Purchases dated on the closing day go on the next statement</Text>
+            <Switch value={closeNext} accessibilityLabel="Purchases on the closing day go on the next statement" onValueChange={async (v) => {
+              setCloseNext(v);
+              try {
+                await setCloseDayNext(account.id, account.statement_day, mondays, v);
+                toast(v ? 'The closing day’s purchases now go on the next statement.' : 'The closing day’s purchases now go on that day’s statement.');
+                onChanged();
+              } catch (e) { setCloseNext(!v); toast(e instanceof Error ? e.message : String(e), { error: true }); }
+            }} />
+          </View>
+          <Text style={{ color: t.muted, fontSize: 12 }}>Some banks (MBNA, for one) put what's dated on the closing day on the next statement. Checking a statement against the bank sets this for you when it explains the difference.</Text>
           <Button title={label('card', 'Save card details')} kind="plain" onPress={saveCard} />
           <Text style={{ color: t.muted, fontSize: 12 }}>The limit fills in from the bank when it reports one. Days are days of the month (e.g. 20 and 10).</Text>
         </Field>

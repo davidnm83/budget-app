@@ -6,7 +6,7 @@ import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { DateField } from '@/components/DateField';
 import { Field, Sheet, useChanged } from '@/components/Forms';
 import { Button } from '@/components/ui';
-import { addCheck, resetMinimum, type CardMinimum } from '@/lib/cardMinimums';
+import { addCheck, resetMinimum, setCloseDayNext, type CardMinimum } from '@/lib/cardMinimums';
 import type { Theme } from '@/lib/theme';
 import { toast } from '@/lib/toast';
 
@@ -24,8 +24,13 @@ export function MinimumLine({ t, had, onCheck }: { t: Theme; had: CardMinimum; o
  * Enter what the bank's statement says; the balance and the interest and fees on it start from what the app
  * worked out. The rules that give the bank's minimum (on this and earlier checks) are shown to pick from.
  */
-export function MinimumCheckSheet({ t, accountId, had, initial, onClose, onSaved }: {
+export function MinimumCheckSheet({ t, accountId, had, initial, closeDay, onClose, onSaved }: {
   t: Theme; accountId: string; had: CardMinimum; initial: { close: string; balance: number; charges: number; plans: number }; onClose: () => void; onSaved: () => void;
+  /**
+   * The last statement as the app works it out with the closing day's purchases where they are now (`now`) and
+   * the other way round (`other`): when only the other way gives the balance entered, the card is switched to it.
+   */
+  closeDay?: { on: boolean; statementDay: number; now: (number | undefined)[]; other: (number | undefined)[] };
 }) {
   const [close, setClose] = useState(initial.close);
   const [balance, setBalance] = useState(initial.balance.toFixed(2));
@@ -43,6 +48,12 @@ export function MinimumCheckSheet({ t, accountId, had, initial, onClose, onSaved
     setBusy(true);
     try {
       const r = await addCheck(accountId, had, check, pick);
+      const near = (xs: (number | undefined)[]) => xs.some((x) => x != null && Math.abs(x - check.balance) < 0.01);
+      if (!pick && closeDay && close === initial.close && !near(closeDay.now) && near(closeDay.other)) {
+        await setCloseDayNext(accountId, closeDay.statementDay, !!had.mondays, !closeDay.on);
+        toast(closeDay.on ? 'That matches with the closing day’s purchases on that statement: the card is set that way now.'
+          : 'That matches with the closing day’s purchases on the next statement, so the card is set that way now (Details).');
+      }
       setResult(r); onSaved();
       if (pick) { toast(`Minimum: ${minimumRuleText(pick)}`); onClose(); }
     } catch (e) { toast(e instanceof Error ? e.message : String(e), { error: true }); }

@@ -42,7 +42,8 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
     supabase.from('account_balances').select('id, kind, type, balance, statement_day, due_day').in('id', cards),
     supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', addDays(now, -120)).eq('pending', false),
   ]);
-  const minimums = await import('./cardMinimums').then((m) => m.loadMinimums()).catch(() => new Map());
+  const { loadMinimums, onStatementDays } = await import('./cardMinimums');
+  const minimums = await loadMinimums().catch(() => new Map<string, import('./cardMinimums').CardMinimum>());
   const ruleOf = (id: string) => minimums.get(id)?.rule ?? undefined;
   // Payment plans on these cards: what isn't billed yet is left out of the amount to pay.
   const plans = await import('./paymentPlans').then((m) => m.loadPlans()).catch(() => []);
@@ -61,8 +62,9 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
     let amount = Math.max(0, owed - mine.reduce((s, p) => s + planHeld(p, now), 0) - transfersOnStatement(bts, owed, now, now).held);
     if (a.statement_day && a.due_day) {
       const c = cardCycle(now, a.statement_day, a.due_day, !!minimums.get(a.id)?.mondays);
-      const mineTxns = (txns ?? []).filter((x: any) => x.account_id === a.id).map((x: any) => ({ id: x.id, date: x.date, amount: Number(x.amount), name: x.name, importId: x.import_id }));
-      const statementAt = (cy: ReturnType<typeof cardCycle>) => cardStatement(owed, mineTxns, cy.lastClose, cy.cycleDays, null, mine,
+      // With the dates statements go by (a bank may put the closing day's purchases on the next statement).
+      const v = onStatementDays(a.statement_day, minimums.get(a.id), (txns ?? []).filter((x: any) => x.account_id === a.id).map((x: any) => ({ id: x.id, date: x.date, amount: Number(x.amount), name: x.name, importId: x.import_id })), mine);
+      const statementAt = (cy: ReturnType<typeof cardCycle>) => cardStatement(owed, v.txns, cy.lastClose, cy.cycleDays, null, v.plans,
         transfersOnStatement(bts, owed, cy.lastClose, now), ruleOf(a.id), cy.prevClose, statedBalance(minimums.get(a.id)?.checks, cy.lastClose), a.kind === 'manual');
       const st = statementAt(c);
       // The two statements before: each month's payment keeps what its own statement asked for.

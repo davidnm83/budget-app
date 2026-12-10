@@ -33,6 +33,7 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
         <Text style={[styles.h, { color: t.muted }]}>BALANCE TRANSFERS</Text>
         <Pressable onPress={() => setForm('new')} hitSlop={8}><Text style={{ color: t.accent, fontWeight: '600' }}>Add a transfer</Text></Pressable>
       </View>
+      {!!shown.length && <Text style={{ color: t.muted, fontSize: 12 }}>What's left follows how most Canadian cards share out a payment: the minimum's interest and fees first, the rest of the minimum to the lowest rate, and anything above it to the highest rate (the card's own balance), then the transfers. An estimate; enter a statement's figure on a transfer to correct it.</Text>}
       {!shown.length && <Text style={{ color: t.muted, fontSize: 13 }}>Moving a balance to another card, usually at a low rate for a while? Add it as it happens or afterwards, and see what a month clears it before the rate goes up.</Text>}
       {shown.map((x) => {
         const g = transferProgress(x, owed(x.toAccountId), now);
@@ -67,13 +68,15 @@ function TransferForm({ t, initial, cards, onClose, onSaved }: { t: Theme; initi
   const [date, setDate] = useState(initial?.date ?? today());
   const [apr, setApr] = useState(initial?.promoApr != null ? String(initial.promoApr) : '');
   const [end, setEnd] = useState(initial?.promoEnd ?? '');
+  const [left, setLeft] = useState(initial?.leftAmount != null ? String(initial.leftAmount) : '');
+  const [leftOn, setLeftOn] = useState(initial?.leftOn ?? '');
   const [links, setLinks] = useState({ outTxnId: initial?.outTxnId ?? null, inTxnId: initial?.inTxnId ?? null, feeTxnId: initial?.feeTxnId ?? null });
   const [rows, setRows] = useState<Pick[]>([]);
   const [picking, setPicking] = useState<keyof typeof links | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirm, confirmSheet] = useConfirm();
-  const changed = useChanged([from, to, amount, fee, date, apr, end, JSON.stringify(links)]);
+  const changed = useChanged([from, to, amount, fee, date, apr, end, left, leftOn, JSON.stringify(links)]);
   const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
   const d = toIsoDate(date);
   // Both cards' transactions around the date, to link by hand (after the fact, or when one wasn't found).
@@ -99,9 +102,11 @@ function TransferForm({ t, initial, cards, onClose, onSaved }: { t: Theme; initi
     if (!(a > 0) || isNaN(f) || f < 0) { setError('Check the amount and the fee.'); return; }
     if (!d) { setError('That date isn’t a date.'); return; }
     if (rate != null && (isNaN(rate) || rate < 0)) { setError('The promo rate is a yearly percentage, like 0 or 1.99.'); return; }
+    const l = left.trim() ? parseMoney(left) : null, lOn = left.trim() ? toIsoDate(leftOn) : null;
+    if (l != null && (isNaN(l) || l < 0 || !lOn)) { setError('For what a statement says is left, give the amount and the statement date.'); return; }
     setBusy(true); setError('');
     try {
-      const id = await saveTransfer(initial?.id ?? null, { fromAccountId: from, toAccountId: to, amount: Math.abs(a), fee: Math.abs(f), date: d, promoApr: rate, promoEnd: e, ...shownLinks });
+      const id = await saveTransfer(initial?.id ?? null, { fromAccountId: from, toAccountId: to, amount: Math.abs(a), fee: Math.abs(f), date: d, promoApr: rate, promoEnd: e, leftAmount: l, leftOn: lOn, ...shownLinks });
       // File the two sides as a pair now; anything still missing is looked for as the banks list it.
       if (shownLinks.outTxnId !== (initial?.outTxnId ?? null) || shownLinks.inTxnId !== (initial?.inTxnId ?? null)) await fileTransferPair(shownLinks.outTxnId, shownLinks.inTxnId);
       await linkTransfers([{ id, fromAccountId: from, toAccountId: to, amount: Math.abs(a), fee: Math.abs(f), date: d, promoApr: rate, promoEnd: e, ...shownLinks, closedOn: null }]);
@@ -131,6 +136,12 @@ function TransferForm({ t, initial, cards, onClose, onSaved }: { t: Theme; initi
         <View style={{ flex: 1 }}><Field t={t} label="Promo rate (% a year)"><TextInput value={apr} onChangeText={setApr} keyboardType="decimal-pad" placeholder="0" placeholderTextColor={t.muted} style={input} /></Field></View>
         <View style={{ flex: 1 }}><Field t={t} label="Promo ends"><DateField value={end} onChange={setEnd} min={d ?? undefined} /></Field></View>
       </View>
+      <Field t={t} label="Left on a statement (optional)" hint="If a statement shows what's left of this transfer, enter it with the statement date. Payments after it are shared out from there; without it, the app works it out from your payments.">
+        <View style={{ flexDirection: 'row', gap: 12 }}>
+          <TextInput value={left} onChangeText={setLeft} keyboardType="decimal-pad" placeholder="0.00" placeholderTextColor={t.muted} style={[input, { flex: 1 }]} accessibilityLabel="Left on the statement" />
+          <View style={{ flex: 1 }}><DateField value={leftOn} onChange={setLeftOn} min={d ?? undefined} /></View>
+        </View>
+      </Field>
       <Field t={t} label="Its transactions" hint="Found by themselves when the banks list them; pick them here if it happened a while ago or one wasn’t found.">
         {([['outTxnId', `Credit on ${cards.find((c) => c.id === from)?.name ?? 'the old card'}`], ['inTxnId', `Charge on ${cards.find((c) => c.id === to)?.name ?? 'the new card'}`], ['feeTxnId', 'The fee']] as const).map(([k, what]) => (
           <Pressable key={k} onPress={() => (from && to ? setPicking(k) : setError('Pick both cards first.'))} style={[styles.pick, { borderColor: t.line, backgroundColor: t.card }]}>

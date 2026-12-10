@@ -16,8 +16,9 @@ export function GoalCard({ t, g, onPress, onMove, compact }: { t: Theme; g: Goal
   const color = p.done ? t.accent : p.onPace === false ? t.series2 : t.accent;
   const line = save
     ? `${money0(g.current)} of ${money0(g.target)}`
+    : g.kind === 'transfer' ? `${money0(g.current)} left of the transfer${g.start_value > 0 ? `'s ${money0(g.start_value)}` : ''}`
     : `${money0(g.current)} still owed${g.start_value > 0 ? ` of ${money0(g.start_value)}` : ''}`;
-  const pace = p.done ? (save ? 'Reached 🎉' : 'Paid off 🎉')
+  const pace = p.done ? (save ? 'Reached 🎉' : g.kind === 'transfer' ? 'Cleared 🎉' : 'Paid off 🎉')
     : g.due ? `${shortDate(g.due)}${g.due.slice(0, 4) !== today().slice(0, 4) ? ` ${g.due.slice(0, 4)}` : ''} · ${p.onPace ? 'on pace' : `${money0(p.behind)} behind`}${p.perMonth != null ? ` · ${money0(p.perMonth)}/month to make it` : ''}`
     : save ? `${money0(p.left)} to go` : 'No date set';
   return (

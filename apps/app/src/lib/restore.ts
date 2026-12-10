@@ -15,7 +15,7 @@ export interface Backup { app: string; format: number; exported_at: string; tabl
 
 // Parents before children.
 const ORDER = ['categories', 'category_groups', 'accounts', 'transactions', 'transaction_splits', 'category_rules', 'merchant_rules',
-  'merchant_sites', 'recurring', 'plan_entries', 'budgets', 'payment_plans', 'goals', 'goal_entries', 'receipts', 'credit_scores', 'balance_transfers', 'balance_snapshots', 'pay_later'];
+  'merchant_sites', 'recurring', 'plan_entries', 'budgets', 'payment_plans', 'balance_transfers', 'goals', 'goal_entries', 'receipts', 'credit_scores', 'balance_snapshots', 'pay_later'];
 const NEVER = ['plaid_items', 'sync_runs'];
 const CHUNK = 400;
 

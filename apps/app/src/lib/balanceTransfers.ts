@@ -2,18 +2,22 @@
 // credit on the old card, the charge and fee on the new one) once the banks list them. The two sides
 // become a transfer pair under "Balance transfer", so they count as neither spending nor income;
 // the fee stays a charge.
-import { addDays, findTransferTxns, type BalanceTransfer } from '@budget-app/core';
+import { addDays, cardCycle, findTransferTxns, minimumPayment, planHeld, plansOnStatement, round2, statementCharges, transferLedger, type BalanceTransfer } from '@budget-app/core';
 import { isOffline } from './offline';
 import { supabase } from './supabase';
 
-export interface CardTransfer extends BalanceTransfer { closedOn: string | null }
+export interface CardTransfer extends BalanceTransfer {
+  closedOn: string | null;
+  /** What was left of it on a statement, as the bank shows it (the end of `leftOn`): payments are shared out from there. */
+  leftAmount?: number | null; leftOn?: string | null;
+}
 export type TransferInput = Omit<CardTransfer, 'id'>;
 const CATEGORY = 'Balance transfer';
 
 const fromRow = (r: any): CardTransfer => ({
   id: r.id, fromAccountId: r.from_account_id, toAccountId: r.to_account_id, amount: Number(r.amount), fee: Number(r.fee ?? 0), date: r.date,
   promoApr: r.promo_apr == null ? null : Number(r.promo_apr), promoEnd: r.promo_end, outTxnId: r.out_transaction_id, inTxnId: r.in_transaction_id,
-  feeTxnId: r.fee_transaction_id, closedOn: r.closed_on,
+  feeTxnId: r.fee_transaction_id, closedOn: r.closed_on, leftAmount: r.left_amount == null ? null : Number(r.left_amount), leftOn: r.left_on ?? null,
 });
 const toRow = (t: Partial<TransferInput>) => ({
   ...(t.fromAccountId !== undefined ? { from_account_id: t.fromAccountId } : {}), ...(t.toAccountId !== undefined ? { to_account_id: t.toAccountId } : {}),
@@ -21,14 +25,65 @@ const toRow = (t: Partial<TransferInput>) => ({
   ...(t.promoApr !== undefined ? { promo_apr: t.promoApr } : {}), ...(t.promoEnd !== undefined ? { promo_end: t.promoEnd } : {}),
   ...(t.outTxnId !== undefined ? { out_transaction_id: t.outTxnId } : {}), ...(t.inTxnId !== undefined ? { in_transaction_id: t.inTxnId } : {}),
   ...(t.feeTxnId !== undefined ? { fee_transaction_id: t.feeTxnId } : {}), ...(t.closedOn !== undefined ? { closed_on: t.closedOn } : {}),
+  ...(t.leftAmount !== undefined ? { left_amount: t.leftAmount } : {}), ...(t.leftOn !== undefined ? { left_on: t.leftOn } : {}),
 });
 const fail = (e: { message: string } | null) => { if (e) throw new Error(e.message); };
 
-/** All transfers; none (quietly) before the migration has run. */
+/** All transfers, each with what's left of it as the card's payments were shared out; none (quietly) before the migration has run. */
 export async function loadTransfers(): Promise<CardTransfer[]> {
   const { data, error } = await supabase.from('balance_transfers').select('*').order('date', { ascending: false });
   if (error) return [];
-  return (data ?? []).map(fromRow);
+  const list = (data ?? []).map(fromRow);
+  await withHistory(list).catch(() => undefined);
+  return list;
+}
+
+/**
+ * Works out how each card's payments paid down its transfers (transferLedger): the statement minimum's
+ * interest, fees and instalments first, the rest of the minimum to the lowest rate, anything above it to the
+ * highest rate (the card's regular balance, then the transfers). Sets `history` on each open transfer.
+ */
+async function withHistory(list: CardTransfer[]): Promise<void> {
+  const now = new Date().toISOString().slice(0, 10);
+  const open = list.filter((t) => !t.closedOn && t.date <= now);
+  const cards = [...new Set(open.map((t) => t.toAccountId))];
+  if (!cards.length) return;
+  const from = addDays(open.reduce((m, t) => (t.date < m ? t.date : m), now), -40);
+  const [{ data: accts }, { data: rows }] = await Promise.all([
+    supabase.from('account_balances').select('id, balance, statement_day, due_day').in('id', cards),
+    supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', from).eq('pending', false).limit(5000),
+  ]);
+  const { loadMinimums, onStatementDays } = await import('./cardMinimums');
+  const minimums = await loadMinimums().catch(() => new Map<string, import('./cardMinimums').CardMinimum>());
+  const plans = await import('./paymentPlans').then((m) => m.loadPlans()).catch(() => []);
+  for (const a of (accts ?? []) as any[]) {
+    const mine = open.filter((t) => t.toAccountId === a.id);
+    const m = minimums.get(a.id);
+    const v = onStatementDays(a.statement_day, m, ((rows ?? []) as any[]).filter((r) => r.account_id === a.id)
+      .map((r) => ({ id: r.id as string, date: r.date as string, amount: Number(r.amount), name: r.name as string | null, importId: r.import_id as string | null })),
+      plans.filter((p) => p.accountId === a.id));
+    const heldOn = (d: string) => v.plans.reduce((s, p) => s + planHeld(p, d), 0);
+    const closes: string[] = [];
+    if (a.statement_day && a.due_day) {
+      for (let c = cardCycle(now, a.statement_day, a.due_day, !!m?.mondays); c.lastClose >= from; c = cardCycle(c.prevClose, a.statement_day, a.due_day, !!m?.mondays)) closes.unshift(c.lastClose);
+    }
+    const prevOf = (close: string) => cardCycle(close, a.statement_day, a.due_day, !!m?.mondays).prevClose;
+    const rule = m?.rule ?? undefined;
+    const ledger = transferLedger({
+      transfers: mine, txns: v.txns, owedNow: Math.max(0, Number(a.balance ?? 0)), heldOn, closes, today: now,
+      moves: new Set(v.plans.flatMap((p) => [p.purchaseTxnId, p.creditTxnId]).filter(Boolean) as string[]),
+      partsAt: (close, owed) => {
+        const prev = prevOf(close);
+        const charges = statementCharges(v.txns, prev, close);
+        const billed = plansOnStatement(v.plans, prev, close, v.txns);
+        const minimum = minimumPayment(round2(owed - heldOn(close)), rule, charges + billed.fees, billed.instalments);
+        // What the minimum pays first: interest and fees (and instalments) where the card's rule adds them on.
+        const rest = Math.min(minimum, (rule?.plusCharges ? charges + billed.fees : 0) + (rule?.plusPlans ? billed.instalments : 0));
+        return { core: round2(minimum - rest), rest: round2(rest) };
+      },
+    });
+    for (const t of mine) t.history = ledger.get(t.id);
+  }
 }
 
 export async function saveTransfer(id: string | null, t: Partial<TransferInput>): Promise<string> {

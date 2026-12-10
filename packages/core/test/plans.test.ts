@@ -184,6 +184,16 @@ describe('a plan whose interest the bank bills with each instalment', () => {
   });
 });
 
+describe('an instalment paid ahead', () => {
+  // The last instalment, dated in the next cycle, was paid off with a payment before the statement it falls on closed.
+  const p = { id: 'p', description: 'Tires', principal: 600, months: 3, apr: 0, setupFee: 0, startDate: '2026-09-15', instalments: { '3': { paidBy: 'pay' } } };
+  it('is not asked for again on the statement it falls on', () => {
+    expect(plansOnStatement([p], '2026-10-16', '2026-11-16', [{ id: 'pay', date: '2026-10-10', amount: 200 }]).instalments).toBe(0);
+    // Paid after that statement closed: it was still billed on it.
+    expect(plansOnStatement([p], '2026-10-16', '2026-11-16', [{ id: 'pay', date: '2026-11-20', amount: 200 }]).instalments).toBe(200);
+  });
+});
+
 describe('a plan whose one-time charge the bank makes on the day it is set up', () => {
   const p = { id: 'p', description: 'Desk', principal: 1200, months: 24, apr: 9, setupFee: 24, createdOn: '2026-10-02', startDate: '2026-10-18' };
   it('is charged that day, apart from the first instalment', () => {

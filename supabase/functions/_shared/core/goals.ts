@@ -10,7 +10,8 @@
 import { addDays, daysBetween, type IsoDate } from './dates.ts';
 import { round2 } from './money.ts';
 
-export type GoalKind = 'save' | 'payoff';
+/** 'transfer': clearing a promo balance transfer before its rate ends (a payoff of what's left of it). */
+export type GoalKind = 'save' | 'payoff' | 'transfer';
 export interface GoalInput {
   kind: GoalKind;
   /** Savings: the amount to reach. Payoff: ignored (the target is $0 owed). */

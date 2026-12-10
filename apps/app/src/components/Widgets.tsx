@@ -14,7 +14,7 @@ import { Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, V
 import { BalanceChart } from '@/components/AccountSheet';
 import { compact, MonthGrid, type DayCell } from '@/components/MonthGrid';
 import { loadOwed } from '@/lib/iou';
-import { PlansCard } from '@/components/PaymentPlans';
+import { PLAN_SORTS, PlansCard, type PlanView } from '@/components/PaymentPlans';
 import { TransfersCard } from '@/components/BalanceTransfers';
 import { CreditScoreCard } from '@/components/CreditScore';
 import { loadPlans } from '@/lib/paymentPlans';
@@ -65,7 +65,9 @@ export interface WidgetCfg extends ChartCfg { title?: string; chart?: Chart;
   /** Layout: width on wide screens, and chart height. */
   w?: 'half' | 'full'; h?: 's' | 'm' | 'l';
   /** Radar: checks switched off and thresholds changed. */
-  radar?: RadarSettings }
+  radar?: RadarSettings;
+  /** Payment plans: order, headings per card, which cards. */
+  plans?: PlanView }
 /** How a Category spending widget draws: monthly bars, a pie of the categories, or a ranked list. */
 export type Chart = 'bars' | 'pie' | 'list';
 /**
@@ -182,7 +184,7 @@ function WidgetBody({ k: entry, refresh = 0, anchor, range }: { k: string; refre
     case 'goals': return <GoalsMini t={t} refresh={refresh} />;
     case 'owed': return <OwedCard t={t} refresh={refresh} />;
     case 'radar': return <Radar t={t} refresh={refresh} settings={cfg.radar} />;
-    case 'plans': return <PlansWidget t={t} refresh={refresh} />;
+    case 'plans': return <PlansWidget t={t} refresh={refresh} view={cfg.plans} />;
     case 'paylater': return <PayLaterWidget t={t} refresh={refresh} />;
     case 'transfers': return <TransfersWidget t={t} refresh={refresh} />;
     case 'scorelog': return <CreditScoreCard refresh={refresh} />;
@@ -411,11 +413,11 @@ function Radar({ t, refresh, settings }: { t: Theme; refresh: number; settings?:
 }
 
 /** Card payment plans, as on the Credit cards page. */
-function PlansWidget({ t, refresh }: { t: Theme; refresh: number }) {
+function PlansWidget({ t, refresh, view }: { t: Theme; refresh: number; view?: PlanView }) {
   const [again, setAgain] = useState(0);
   const { data } = useLoad(() => Promise.all([loadPlans(), loadAccounts()]), [refresh, again]);
   if (!data) return <CardShell t={t} title="Payment plans"><Skeleton color={t.track} /></CardShell>;
-  return <PlansCard t={t} plans={data[0]} accounts={data[1]} onChanged={() => setAgain((n) => n + 1)} />;
+  return <PlansCard t={t} plans={data[0]} accounts={data[1]} view={view} onChanged={() => setAgain((n) => n + 1)} />;
 }
 /** Pay later plans: what's owed, the next payment, each open plan's progress. Tap through to the Pay later page. */
 function PayLaterWidget({ t, refresh }: { t: Theme; refresh: number }) {
@@ -551,7 +553,9 @@ export function WidgetSettings({ kind, cfg, onDone, onClose, widget }: { kind: '
   const [text, setText] = useState(cfg.text ?? '');
   const [plain, setPlain] = useState(!!cfg.plain);
   const [radar, setRadar] = useState<RadarSettings>(cfg.radar ?? {});
-  const changed = useChanged([title, months, custom, from, to, source, view, ids, accs, by, avgLine, numbers, labels, payoff, stack, compare, pace, text, plain, radar]);
+  const [planView, setPlanView] = useState<PlanView>(cfg.plans ?? {});
+  const [pickPlanCards, setPickPlanCards] = useState(false);
+  const changed = useChanged([title, months, custom, from, to, source, view, ids, accs, by, avgLine, numbers, labels, payoff, stack, compare, pace, text, plain, radar, planView]);
   const radarNum = (k: 'unusualPct' | 'unusualMin' | 'cardPct' | 'runwayDays', v: string) => setRadar((r) => { const n = Number(v); const { [k]: _old, ...rest } = r; return v.trim() && isFinite(n) && n >= 0 ? { ...rest, [k]: n } : rest; });
   const [pick, setPick] = useState(false);
   const [pickAcc, setPickAcc] = useState(false);
@@ -582,7 +586,8 @@ export function WidgetSettings({ kind, cfg, onDone, onClose, widget }: { kind: '
   const input = { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 9, fontSize: 15, color: t.text, borderColor: t.line, backgroundColor: t.card };
   const keep = { w: cfg.w, h: cfg.h };
   const done = () => onDone(kind === 'basic'
-    ? { ...keep, title: title.trim() || undefined, ...(widget === 'radar' && (radar.off?.length || Object.keys(radar).some((k) => k !== 'off')) ? { radar: { ...radar, off: radar.off?.length ? radar.off : undefined } } : {}) }
+    ? { ...keep, title: title.trim() || undefined, ...(widget === 'radar' && (radar.off?.length || Object.keys(radar).some((k) => k !== 'off')) ? { radar: { ...radar, off: radar.off?.length ? radar.off : undefined } } : {}),
+      ...(widget === 'plans' && (planView.sort && planView.sort !== 'next' || planView.byCard || planView.cards?.length) ? { plans: { ...(planView.sort && planView.sort !== 'next' ? { sort: planView.sort } : {}), ...(planView.byCard ? { byCard: true } : {}), ...(planView.cards?.length ? { cards: planView.cards } : {}) } } : {}) }
     : kind === 'text' ? { ...keep, title: title.trim() || undefined, text: text.trim() || undefined, ...(plain ? { plain: true } : {}) }
     : {
       ...keep, title: title.trim() || undefined, source, view: shown, months,
@@ -698,6 +703,24 @@ export function WidgetSettings({ kind, cfg, onDone, onClose, widget }: { kind: '
                   </View>
                 ))}
               </Field>
+            </>
+          )}
+          {widget === 'plans' && (
+            <>
+              <Field t={t} label="Order">
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {PLAN_SORTS.map((o) => <Chip key={o.key} label={o.label} on={(planView.sort ?? 'next') === o.key} onPress={() => setPlanView((v) => ({ ...v, sort: o.key }))} />)}
+                </View>
+              </Field>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <Text style={{ color: t.text, flex: 1 }}>Under a heading for each card, with its monthly total</Text>
+                <Switch value={!!planView.byCard} onValueChange={(v) => setPlanView((x) => ({ ...x, byCard: v }))} accessibilityLabel="Group by card" />
+              </View>
+              <Field t={t} label="Cards" hint="Leave it on all cards to show every plan.">
+                <Button kind="plain" title={planView.cards?.length ? `${planView.cards.length} chosen · change` : 'All cards · choose'} onPress={() => setPickPlanCards(true)} />
+              </Field>
+              {data && <MultiPicker visible={pickPlanCards} title="Cards" onClose={() => setPickPlanCards(false)} selected={planView.cards ?? []} onChange={(c) => setPlanView((x) => ({ ...x, cards: c }))}
+                items={data.accounts.filter((a) => a.type === 'credit').map((a) => ({ id: a.id, label: `${a.name}${a.mask ? ` ••${a.mask}` : ''}`, group: 'Credit cards' }))} />}
             </>
           )}
           {widget === 'watch' && (

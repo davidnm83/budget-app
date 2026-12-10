@@ -174,7 +174,7 @@ export function rankRadar(cards: RadarCard[], dismissed: Iterable<string> = []):
 }
 
 /** Goals with a date that are behind an even pace (GOAL-1). The id moves in steps of $50 behind. */
-export function radarGoals(goals: { id: string; name: string; behind: number; perMonth: number | null; kind: 'save' | 'payoff' }[]): RadarCard[] {
+export function radarGoals(goals: { id: string; name: string; behind: number; perMonth: number | null; kind: 'save' | 'payoff' | 'transfer' }[]): RadarCard[] {
   return goals.filter((g) => g.behind >= 25).map((g) => ({
     id: `goal:${g.id}:${Math.floor(g.behind / 50)}`, check: 'goals' as const, severity: 'info' as const, stake: g.behind, href: '/goals',
     title: `${g.name} is ${money(g.behind)} behind`,

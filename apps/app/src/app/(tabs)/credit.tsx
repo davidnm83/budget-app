@@ -18,7 +18,7 @@ import { PlansCard } from '@/components/PaymentPlans';
 import { CreditScoreCard } from '@/components/CreditScore';
 import { PayoffPlan } from '@/components/PayoffPlan';
 import { loadPlans, syncPlans, type CardPlan } from '@/lib/paymentPlans';
-import { loadMinimums, ruleFor, type CardMinimum } from '@/lib/cardMinimums';
+import { loadMinimums, onStatementDays, ruleFor, type CardMinimum } from '@/lib/cardMinimums';
 import { makeEntry } from '@/components/Widgets';
 import { Bar, Card } from '@/components/ui';
 import { loadAccounts, today } from '@/lib/plan';
@@ -79,7 +79,9 @@ export default function Credit() {
     const cycle = a.statement_day && a.due_day ? cardCycle(now, a.statement_day, a.due_day, !!minimums.get(a.id)?.mondays) : null;
     // The part of the balance on payment plans that isn't billed yet isn't part of what the statement asks for.
     // The statement: from the bank's own balance, leaving out plans and promo balance transfers not billed yet.
-    const st = cycle ? cardStatement(bankOwed, mine, cycle.lastClose, cycle.cycleDays, a.apr ?? null, plans.filter((p) => p.accountId === a.id),
+    // With the dates statements go by (a bank may put the closing day's purchases on the next statement).
+    const v = onStatementDays(a.statement_day, minimums.get(a.id), mine, plans.filter((p) => p.accountId === a.id));
+    const st = cycle ? cardStatement(bankOwed, v.txns, cycle.lastClose, cycle.cycleDays, a.apr ?? null, v.plans,
       transfersOnStatement(transfers.filter((x) => x.toAccountId === a.id && !x.closedOn), owed, cycle.lastClose, now), ruleFor(minimums, a.id), cycle.prevClose, statedBalance(minimums.get(a.id)?.checks, cycle.lastClose), a.kind === 'manual') : null;
     return { a, owed, u: utilization(owed, a.credit_limit), cycle, st };
   }).sort((x, y) => y.owed - x.owed), [cards, txns, now, plans, transfers, minimums]);

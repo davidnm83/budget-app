@@ -1,6 +1,7 @@
 // Goals (GOAL-1): loads goals with what each one counts (an account's balance, money marked for it,
 // or what's still owed on a loan or card) and works out progress with @budget-app/core.
-import { goalProgress, nextRefillDate, type GoalKind, type GoalProgress } from '@budget-app/core';
+import { goalProgress, nextRefillDate, transferProgress, type GoalKind, type GoalProgress } from '@budget-app/core';
+import { loadTransfers, type CardTransfer } from './balanceTransfers';
 import { loadAccounts, today } from './plan';
 import { supabase } from './supabase';
 import { signedBalance, type Account } from './types';
@@ -8,6 +9,8 @@ import { signedBalance, type Account } from './types';
 export interface GoalRow {
   id: string; name: string; icon: string | null; kind: GoalKind; target: number; target_date: string | null; start_date: string;
   start_value: number; account_id: string | null; refills: boolean; sort: number; closed_on: string | null;
+  /** A 'transfer' goal: the balance transfer to clear. */
+  transfer_id?: string | null;
 }
 export interface GoalEntry { id: string; goal_id: string; date: string; amount: number; note: string | null }
 export interface Goal extends GoalRow {
@@ -16,6 +19,8 @@ export interface Goal extends GoalRow {
   /** The date the pace is measured against (a yearly fund's next one). */
   due: string | null;
   account: Account | null;
+  /** A 'transfer' goal's transfer. */
+  transfer: CardTransfer | null;
   progress: GoalProgress;
   entries: GoalEntry[];
 }
@@ -23,12 +28,14 @@ export interface Goal extends GoalRow {
 /** What a payoff goal's account owes now (positive). */
 export const owedOn = (a: Account) => Math.max(0, -signedBalance(a));
 
-export async function loadGoals(): Promise<{ goals: Goal[]; accounts: Account[] }> {
+export async function loadGoals(): Promise<{ goals: Goal[]; accounts: Account[]; transfers: CardTransfer[] }> {
   const [g, e, accounts] = await Promise.all([
     supabase.from('goals').select('*').order('sort').order('created_at'),
     supabase.from('goal_entries').select('id, goal_id, date, amount, note').order('date', { ascending: false }),
     loadAccounts(),
   ]);
+  // Balance transfers (worked out from the card's payments) only when a goal follows one.
+  const transfers = ((g.data ?? []) as any[]).some((r) => r.kind === 'transfer') ? await loadTransfers() : [];
   if (g.error) throw new Error(/goals/.test(g.error.message) && /exist|schema cache/.test(g.error.message) ? 'Goals need the newest database update (supabase db push).' : g.error.message);
   const entries = ((e.data ?? []) as any[]).map((x) => ({ ...x, amount: Number(x.amount) })) as GoalEntry[];
   const now = today();
@@ -37,16 +44,19 @@ export async function loadGoals(): Promise<{ goals: Goal[]; accounts: Account[] 
     const account = accounts.find((a) => a.id === row.account_id) ?? null;
     const mine = entries.filter((x) => x.goal_id === row.id);
     const marked = mine.reduce((s, x) => s + x.amount, 0);
-    const current = row.kind === 'payoff' ? (account ? owedOn(account) : row.start_value) : account ? signedBalance(account) : marked;
+    const transfer = transfers.find((x) => x.id === row.transfer_id) ?? null;
+    // A transfer: what's left of it, as the card's payments were shared out (see transferLedger).
+    const current = row.kind === 'transfer' ? (transfer ? transferProgress(transfer, account ? owedOn(account) : Infinity, now).remaining : 0)
+      : row.kind === 'payoff' ? (account ? owedOn(account) : row.start_value) : account ? signedBalance(account) : marked;
     // A yearly fund measures its pace over the year leading to its next date, from empty.
     const due = row.target_date && row.refills ? nextRefillDate(row.target_date, now) : row.target_date;
     const rolled = !!(row.refills && due && row.target_date && due !== row.target_date);
     const startDate = rolled ? `${Number(due!.slice(0, 4)) - 1}${due!.slice(4)}` : row.start_date;
     const startValue = rolled ? 0 : row.start_value;
     const progress = goalProgress({ kind: row.kind, target: row.target, targetDate: due, startDate, startValue, current }, now);
-    return { ...row, current, due, account, progress, entries: mine };
+    return { ...row, current, due, account, transfer, progress, entries: mine };
   });
-  return { goals, accounts };
+  return { goals, accounts, transfers };
 }
 
 export async function addGoalEntry(goalId: string, amount: number, note: string | null, date = today()) {

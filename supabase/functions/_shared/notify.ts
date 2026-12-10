@@ -154,7 +154,8 @@ export async function notesFor(admin: Admin, userId: string, s: NotifySettings, 
       admin.from('goal_entries').select('goal_id, amount').eq('user_id', userId),
     ]);
     if (error) return [];
-    return noteGoals(((g ?? []) as any[]).map((r) => {
+    // A balance transfer goal needs the card's payments shared out (the app does it); it isn't followed here.
+    return noteGoals(((g ?? []) as any[]).filter((r) => r.kind !== 'transfer').map((r) => {
       const account = accts.find((a) => a.id === r.account_id);
       const marked = ((e ?? []) as any[]).filter((x) => x.goal_id === r.id).reduce((x, y) => x + num(y.amount), 0);
       const current = r.kind === 'payoff' ? (account ? Math.max(0, -signed(account)) : num(r.start_value)) : account ? signed(account) : marked;

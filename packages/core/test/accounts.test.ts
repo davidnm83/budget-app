@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cardStatement, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
+import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
 
 describe('loan payoff', () => {
   const txns = [
@@ -138,5 +138,63 @@ describe('statement charges and plans', () => {
     expect(statementCharges(t, '2026-08-17', '2026-09-16')).toBe(44.31);
     const plan = { id: 'p', description: 'Phone', principal: 1000, months: 5, startDate: '2026-07-10', setupFee: 0, apr: 0, monthlyFee: 8.5 };
     expect(plansBilled([plan], '2026-08-17', '2026-09-16')).toBe(208.5);
+  });
+});
+
+describe('a bank that puts the closing day\'s purchases on the next statement', () => {
+  it('counts them the day after', () => {
+    expect(statementDate('2026-11-23', 23, false, true)).toBe('2026-11-24');
+    expect(statementDate('2026-11-22', 23, false, true)).toBe('2026-11-22');
+    expect(statementDate('2026-11-23', 23, false, false)).toBe('2026-11-23');
+  });
+  it('leaves them off the statement that closed that day', () => {
+    // Owed $700 today. On the closing day (Nov 23) a $53.69 purchase, refunded on the 25th, and a $40 one.
+    const txns = [{ date: '2026-11-10', amount: -100 }, { date: '2026-11-23', amount: -53.69 }, { date: '2026-11-23', amount: -40 }, { date: '2026-11-25', amount: 53.69 }];
+    const as = (next: boolean) => txns.map((t) => ({ ...t, date: statementDate(t.date, 23, false, next) }));
+    expect(cardStatement(700, as(false), '2026-11-23', 30, null).statementOwed).toBe(753.69);
+    expect(cardStatement(700, as(true), '2026-11-23', 30, null).statementOwed).toBe(660);
+  });
+});
+
+describe('sharing card payments among balance transfers', () => {
+  // A card owing 1000 of its own takes two 0% transfers. Statements close on the 15th; the minimum is $10 + interest and fees.
+  const transfers = [
+    { id: 'a', fromAccountId: 'x', toAccountId: 'card', amount: 1700, fee: 0, date: '2026-07-16', promoApr: 0, promoEnd: '2027-07-16', inTxnId: 'a-in' },
+    { id: 'b', fromAccountId: 'y', toAccountId: 'card', amount: 1000, fee: 0, date: '2026-08-03', promoApr: 0, promoEnd: '2027-08-03', inTxnId: 'b-in' },
+  ];
+  const txns = [
+    { id: 'a-in', date: '2026-07-16', amount: -1700, name: 'BALANCE TRANSFER' },
+    { id: 'p1', date: '2026-07-20', amount: 500, name: 'PAYMENT - THANK YOU' },
+    { id: 'b-in', date: '2026-08-03', amount: -1000, name: 'BALANCE TRANSFER' },
+    { id: 'p2', date: '2026-08-20', amount: 800, name: 'PAYMENT - THANK YOU' },
+  ];
+  const closes = ['2026-07-15', '2026-08-15'];
+  const partsAt = () => ({ core: 10, rest: 0 });
+
+  it('puts the minimum on the lowest rate, and the rest on the regular balance first', () => {
+    const h = transferLedger({ transfers, txns, owedNow: 2400, closes, partsAt, today: '2026-08-31' });
+    // July: $10 to A, $490 to the card's own 1000. August: $10 to A, the card's last 510, then 280 to A (its promo ends first).
+    expect(leftOn(h.get('a'), '2026-07-31')).toBe(1690);
+    expect(leftOn(h.get('a'), '2026-08-31')).toBe(1400);
+    expect(leftOn(h.get('b'), '2026-08-31')).toBe(1000);
+    expect(transferProgress({ ...transfers[0], history: h.get('a') }, 2400, '2026-08-31').remaining).toBe(1400);
+  });
+
+  it('pays the statement interest and fees before any of it reaches a transfer', () => {
+    const h = transferLedger({ transfers: [transfers[0]], txns: [txns[0], { id: 'i', date: '2026-08-10', amount: -30, name: 'INTEREST CHARGES' }, { id: 'p', date: '2026-08-20', amount: 1100, name: 'PAYMENT' }],
+      owedNow: 1630, closes, partsAt: () => ({ core: 10, rest: 30 }), today: '2026-08-31' });
+    // 30 for the interest, 10 to the transfer, the card's own 1000, then 60 more on the transfer.
+    expect(leftOn(h.get('a'), '2026-08-31')).toBe(1630);
+  });
+
+  it('starts from what a statement says is left, and never holds more than the card owes', () => {
+    const h = transferLedger({ transfers: [{ ...transfers[1], leftAmount: 900, leftOn: '2026-08-15' }, transfers[0]], txns, owedNow: 2400, closes, partsAt, today: '2026-08-31' });
+    expect(leftOn(h.get('b'), '2026-08-31')).toBe(900);
+    const low = transferLedger({ transfers, txns, owedNow: 2000, closes, partsAt, today: '2026-08-31' });
+    expect((leftOn(low.get('a'), '2026-08-31') ?? 0) + (leftOn(low.get('b'), '2026-08-31') ?? 0)).toBeLessThanOrEqual(2000);
+  });
+
+  it('leaves a transfer the way it was without its history', () => {
+    expect(transferProgress(transfers[0], 5000, '2026-08-31').remaining).toBe(1700);
   });
 });

@@ -1,8 +1,8 @@
 // Goals (GOAL-1): saving up to an amount (from an account's balance or money you mark for it) or
-// paying a loan or card down to nothing, each with an optional date. A fund that refills each year
+// paying a loan or card down to nothing (or clearing a balance transfer), each with an optional date. A fund that refills each year
 // (IDEA-7: insurance, car repairs, gifts) is a savings goal whose date moves on a year once it passes.
-import { formatMoney, parseMoney, shortDate, toIsoDate } from '@budget-app/core';
-import { useCallback, useState } from 'react';
+import { formatMoney, parseMoney, shortDate, toIsoDate, transferProgress } from '@budget-app/core';
+import { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { EmojiField } from '@/components/EmojiPicker';
 import { DateField } from '@/components/DateField';
@@ -12,6 +12,7 @@ import { GoalCard } from '@/components/GoalCard';
 import { Bar, Button, Card, Chip, Fab, Segmented } from '@/components/ui';
 import { useFocusLoad } from '@/lib/focusLoad';
 import { PageBoard } from '@/components/PageBoard';
+import { loadTransfers, type CardTransfer } from '@/lib/balanceTransfers';
 import { addGoalEntry, loadGoals, owedOn, type Goal } from '@/lib/goals';
 import { PAGE_MAX, UNDER_BAR } from '@/lib/layout';
 import { today } from '@/lib/plan';
@@ -48,7 +49,7 @@ export default function Goals() {
         {!!error && <Text style={{ color: t.danger }}>{error}</Text>}
         {goals == null ? <PageSkeleton tiles={0} cards={3} /> : !open.length && !done.length ? (
           <EmptyState icon="flag-outline" title="No goals yet"
-            text="Save up for something, build a fund that refills each year (insurance, car repairs, gifts), or set a date to pay off a loan or card."
+            text="Save up for something, build a fund that refills each year (insurance, car repairs, gifts), set a date to pay off a loan or card, or clear a balance transfer before its promo rate ends."
             action="New goal" onAction={() => setEditing({})} />
         ) : null}
         {open.map((g) => <GoalCard key={g.id} t={t} g={g} onPress={() => setEditing(g)} onMove={(dir) => setMoving({ goal: g, dir })} />)}
@@ -104,7 +105,10 @@ function MoneySheet({ goal, dir, onClose, onSaved }: { goal: Goal; dir: 1 | -1; 
 
 function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<Goal>; accounts: Account[]; onClose: () => void; onSaved: () => void }) {
   const t = useTheme();
-  const [kind, setKind] = useState<'save' | 'payoff'>(initial.kind ?? 'save');
+  const [kind, setKind] = useState<'save' | 'payoff' | 'transfer'>(initial.kind ?? 'save');
+  const [transferId, setTransferId] = useState<string | null>(initial.transfer_id ?? null);
+  const [transfers, setTransfers] = useState<CardTransfer[] | null>(null);
+  useEffect(() => { if (kind === 'transfer' && !transfers) loadTransfers().then(setTransfers).catch(() => setTransfers([])); }, [kind, transfers]);
   const [name, setName] = useState(initial.name ?? '');
   const [icon, setIcon] = useState(initial.icon ?? '');
   const [target, setTarget] = useState(initial.target ? String(initial.target) : '');
@@ -112,7 +116,7 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
   const [accountId, setAccountId] = useState<string | null>(initial.account_id ?? null);
   const [refills, setRefills] = useState(!!initial.refills);
   const [error, setError] = useState('');
-  const changed = useChanged([kind, name, icon, target, date, accountId, refills]);
+  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId]);
   const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
   const visible = accounts.filter((a) => !a.is_hidden);
   const savings = visible.filter((a) => a.type === 'depository' || a.type === 'investment');
@@ -121,7 +125,7 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
 
   const save = async () => {
     const d = date.trim() ? toIsoDate(date) : null;
-    if (!name.trim()) { setError('Give the goal a name.'); return; }
+    if (!name.trim() && kind !== 'transfer') { setError('Give the goal a name.'); return; }
     if (date.trim() && !d) { setError('That date isn’t a date.'); return; }
     if (refills && !d) { setError('A fund that refills each year needs the date it’s for.'); return; }
     let row: Record<string, unknown>;
@@ -132,6 +136,11 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
       // Counting an account: progress starts from its balance today (only when the goal is new or the account changed).
       const startValue = acct && (!exists || initial.account_id !== accountId) ? Math.max(0, signedBalance(acct)) : exists ? initial.start_value ?? 0 : 0;
       row = { kind, name: name.trim(), icon: icon || null, target: a, target_date: d, account_id: acct?.id ?? null, refills, start_value: refills ? 0 : startValue };
+    } else if (kind === 'transfer') {
+      const bt = (transfers ?? []).find((x) => x.id === transferId);
+      if (!bt) { setError('Pick the balance transfer to clear.'); return; }
+      // Progress runs from the whole transfer (with its fee) down to nothing; the date is when its promo rate ends.
+      row = { kind, name: name.trim(), icon: icon || null, target: 0, target_date: d, account_id: bt.toAccountId, transfer_id: bt.id, refills: false, start_value: bt.amount + bt.fee };
     } else {
       const acct = debts.find((x) => x.id === accountId);
       if (!acct) { setError('Pick the loan or card to pay off.'); return; }
@@ -158,7 +167,7 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
         {exists && <Button title={initial.closed_on ? 'Reopen' : 'Done'} kind="plain" onPress={() => close(!initial.closed_on)} />}
         <Button title="Save" onPress={save} style={{ flex: 1 }} />
       </View>}>
-      <Segmented value={kind} onChange={(k) => { setKind(k); setAccountId(null); }} options={[{ value: 'save', label: 'Save up' }, { value: 'payoff', label: 'Pay off' }]} />
+      <Segmented value={kind} onChange={(k) => { setKind(k); setAccountId(null); }} options={[{ value: 'save', label: 'Save up' }, { value: 'payoff', label: 'Pay off' }, { value: 'transfer', label: 'Clear a transfer' }]} />
       <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-end' }}>
         <Field t={t} label="Icon"><EmojiField value={icon} onChange={setIcon} placeholder={kind === 'save' ? '🎯' : '🏁'} /></Field>
         <View style={{ flex: 1 }}><Field t={t} label="Name"><TextInput value={name} onChangeText={setName} placeholder={kind === 'save' ? 'e.g. Emergency fund' : 'e.g. Car loan gone'} placeholderTextColor={t.muted} style={input} /></Field></View>
@@ -181,6 +190,22 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
               <Switch value={refills} onValueChange={setRefills} />
             </View>
           )}
+        </>
+      ) : kind === 'transfer' ? (
+        <>
+          <Field t={t} label="Balance transfer" hint="What's left of it follows how the card shares out your payments (see Balance transfers on the Credit cards page).">
+            {transfers == null ? <Text style={{ color: t.muted }}>Loading…</Text> : transfers.filter((x) => !x.closedOn).length ? (
+              <View style={styles.chips}>{transfers.filter((x) => !x.closedOn).map((x) => {
+                const from = accounts.find((a) => a.id === x.fromAccountId)?.name ?? 'A card', to = accounts.find((a) => a.id === x.toAccountId);
+                const left = transferProgress(x, to ? owedOn(to) : Infinity, today()).remaining;
+                return <Chip key={x.id} label={`${from} → ${to?.name ?? 'a card'} · ${money0(left)} left`} on={transferId === x.id}
+                  onPress={() => { setTransferId(x.id); if (x.promoEnd) setDate(x.promoEnd); if (!name.trim()) setName(`${from} transfer cleared`); }} />;
+              })}</View>
+            ) : <Text style={{ color: t.muted }}>No balance transfers yet. Add one under Balance transfers on the Credit cards page.</Text>}
+          </Field>
+          <Field t={t} label="Cleared by" hint="When its promo rate ends; anything left after that is charged the card's usual rate.">
+            <DateField value={date} onChange={setDate} />
+          </Field>
         </>
       ) : (
         <>

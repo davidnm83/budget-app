@@ -5,7 +5,7 @@
  */
 import { daysBetween, parseIso, toIso, type IsoDate } from './dates.ts';
 import { round2 } from './money.ts';
-import { planHeld, planSchedule, type PlanOnCard } from './plans.ts';
+import { looksLikePayment, planHeld, planSchedule, type PlanOnCard } from './plans.ts';
 
 function onDay(y: number, m: number, day: number): IsoDate {
   const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
@@ -35,6 +35,15 @@ export function cardCycle(today: IsoDate, statementDay: number, dueDay: number, 
   let due = onDay(lc.getUTCFullYear(), lc.getUTCMonth(), dueDay);
   if (due <= lastClose) due = onDay(lc.getUTCFullYear(), lc.getUTCMonth() + 1, dueDay);
   return { lastClose, nextClose, prevClose, due, cycleDays: daysBetween(lastClose, nextClose), daysToDue: daysBetween(today, due) };
+}
+
+/**
+ * The date a transaction counts on for statements. Some banks put what's dated on the closing day itself on the
+ * next statement (`closeDayNext`): those count the day after, and so does a plan set up that day.
+ */
+export function statementDate(date: IsoDate, statementDay: number, mondays: boolean, closeDayNext: boolean): IsoDate {
+  if (!closeDayNext) return date;
+  return cardCycle(date, statementDay, 1, mondays).lastClose === date ? toIso(new Date(parseIso(date).getTime() + 86_400_000)) : date;
 }
 
 /** The closing date before `close`: the same day a month earlier (a cycle's length back is close enough when the day is short). */
@@ -145,6 +154,102 @@ export interface BalanceTransfer {
   promoApr: number | null; // yearly %, while the promo lasts
   promoEnd: IsoDate | null;
   outTxnId?: string | null; inTxnId?: string | null; feeTxnId?: string | null;
+  /** What was left of it day by day, as payments were shared out (transferLedger). Without it: the amount, up to what the card owes. */
+  history?: TransferLeft[];
+}
+
+/** What was left of a transfer at the end of a day, from that day on (see transferLedger). */
+export interface TransferLeft { date: IsoDate; left: number }
+/** What was left of a transfer at the end of `date`, or null when that isn't known. */
+export function leftOn(history: TransferLeft[] | null | undefined, date: IsoDate): number | null {
+  if (!history?.length) return null;
+  let out: number | null = null;
+  for (const h of history) { if (h.date <= date) out = h.left; else break; }
+  return out;
+}
+
+/**
+ * How a card's payments pay down its balance transfers, the way Canadian banks (TD among them) share them out.
+ * Each statement's minimum first pays its interest, fees and plan instalments (`rest`); the rest of the minimum
+ * (`core`, the $10 or the percentage) goes to the lowest-rate balance (a promo transfer). What's paid above the
+ * minimum goes to the highest-rate balance first: the card's regular balance, then the transfers. Transfers at
+ * the same rate are paid in the order their promo ends. A figure from a statement (`leftAmount` on `leftOn`)
+ * sets a transfer's balance that day. What's left of the card's balance after its transfers and plans is the
+ * regular balance; a transfer never holds more than that leaves room for.
+ */
+export function transferLedger(o: {
+  transfers: (BalanceTransfer & { leftAmount?: number | null; leftOn?: IsoDate | null })[];
+  /** The card's transactions (by the dates statements go by), from before the first transfer to today. */
+  txns: { id?: string; date: IsoDate; amount: number; name?: string | null }[];
+  /** Owed on the card now, as the bank's balance has it (positive). */
+  owedNow: number;
+  /** Plan purchases inside the bank's balance on a date (not the regular balance). */
+  heldOn?: (date: IsoDate) => number;
+  /** Statement closing dates, oldest first. */
+  closes: IsoDate[];
+  /** A statement's minimum, split into what pays interest, fees and instalments, and the rest. */
+  partsAt?: (close: IsoDate, owedAtClose: number) => { core: number; rest: number };
+  /** Plan purchases and credits, and the like: not payments. */
+  moves?: Set<string>;
+  today: IsoDate;
+}): Map<string, TransferLeft[]> {
+  const out = new Map<string, TransferLeft[]>();
+  const list = o.transfers.filter((t) => t.date <= o.today);
+  if (!list.length) return out;
+  const own = new Set(list.flatMap((t) => [t.inTxnId, t.outTxnId, t.feeTxnId]).filter(Boolean) as string[]);
+  const startOf = (t: BalanceTransfer) => o.txns.find((x) => x.id && x.id === t.inTxnId)?.date ?? t.date;
+  const first = list.reduce((m, t) => (startOf(t) < m ? startOf(t) : m), o.today);
+  // From the statement before the first transfer: its minimum is what the first payment after goes by.
+  const start = o.closes.filter((c) => c <= first).pop() ?? first;
+  const txns = o.txns.filter((t) => t.date >= start && t.date <= o.today);
+  let owed = o.owedNow + txns.reduce((x, t) => x + t.amount, 0);
+  const held = (d: IsoDate) => (o.heldOn ? o.heldOn(d) : 0);
+  const seg = new Map<string, number>();
+  const sum = () => [...seg.values()].reduce((a, b) => a + b, 0);
+  const rate = (t: BalanceTransfer) => t.promoApr ?? 0;
+  const ends = (t: BalanceTransfer) => t.promoEnd ?? '9999-12-31';
+  const lowFirst = [...list].sort((a, b) => rate(a) - rate(b) || ends(a).localeCompare(ends(b)) || a.date.localeCompare(b.date));
+  const highFirst = [...list].sort((a, b) => rate(b) - rate(a) || ends(a).localeCompare(ends(b)) || a.date.localeCompare(b.date));
+  const payInto = (order: typeof list, amount: number) => {
+    for (const t of order) {
+      if (amount <= 0.004) break;
+      const has = seg.get(t.id);
+      if (has == null || has <= 0) continue;
+      const take = Math.min(has, amount);
+      seg.set(t.id, round2(has - take)); amount = round2(amount - take);
+    }
+    return amount;
+  };
+  let core = 0, rest = 0; // what's left of the last statement's minimum, in its two parts
+  const days = [...new Set([...txns.map((t) => t.date), ...list.map(startOf), ...list.filter((t) => t.leftOn).map((t) => t.leftOn!), ...o.closes.filter((c) => c >= start && c <= o.today)])].sort();
+  const closes = new Set(o.closes);
+  for (const d of days) {
+    for (const t of list) if (startOf(t) === d && !seg.has(t.id)) seg.set(t.id, round2(t.amount + t.fee));
+    // Charges first, so a payment the same day finds them.
+    for (const x of txns.filter((y) => y.date === d).sort((a, b) => a.amount - b.amount)) {
+      const pays = x.amount > 0 && !(x.id && (own.has(x.id) || o.moves?.has(x.id))) && (!x.name || looksLikePayment(x.name));
+      const regular = owed - sum() - held(d);
+      owed = round2(owed - x.amount);
+      if (!pays) continue;
+      let p = x.amount;
+      const toRest = Math.min(p, rest); rest -= toRest; p -= toRest;
+      const toCore = Math.min(p, core); core -= toCore; p -= toCore;
+      p += payInto(lowFirst, toCore); // nothing on a transfer: it stays with the regular balance
+      const toRegular = Math.min(p, Math.max(0, regular - toRest)); p -= toRegular;
+      payInto(highFirst, p);
+    }
+    for (const t of list) if (t.leftOn === d && t.leftAmount != null && seg.has(t.id)) seg.set(t.id, round2(Math.max(0, t.leftAmount)));
+    // Never more on the transfers than the balance leaves room for (a credit the app can't place, a missed transaction).
+    const room = round2(owed - held(d));
+    if (sum() > room + 0.004) payInto(highFirst, round2(sum() - Math.max(0, room)));
+    if (closes.has(d)) { const m = o.partsAt ? o.partsAt(d, owed) : { core: 0, rest: 0 }; core = Math.max(0, m.core); rest = Math.max(0, m.rest); }
+    for (const [id, left] of seg) {
+      const h = out.get(id) ?? [];
+      if (!h.length || Math.abs(h[h.length - 1].left - left) > 0.004) h.push({ date: d, left });
+      out.set(id, h);
+    }
+  }
+  return out;
 }
 
 export interface TransferProgress {
@@ -163,12 +268,12 @@ export interface TransferProgress {
  */
 export function transfersOnStatement(list: BalanceTransfer[], owedOnTo: number, lastClose: IsoDate, today: IsoDate): { held: number; moves: (string | null | undefined)[] } {
   const held = list.filter((t) => t.date <= lastClose && (!t.promoEnd || t.promoEnd > lastClose))
-    .reduce((s, t) => s + transferProgress(t, owedOnTo, today).remaining, 0);
+    .reduce((s, t) => s + (leftOn(t.history, lastClose) ?? transferProgress(t, owedOnTo, today).remaining), 0);
   return { held: round2(Math.min(held, owedOnTo)), moves: list.map((t) => t.inTxnId) };
 }
 
 export function transferProgress(t: BalanceTransfer, owedOnTo: number, today: IsoDate): TransferProgress {
-  const remaining = round2(Math.max(0, Math.min(owedOnTo, t.amount + t.fee)));
+  const remaining = round2(Math.max(0, Math.min(owedOnTo, leftOn(t.history, today) ?? t.amount + t.fee)));
   if (!t.promoEnd) return { remaining, daysLeft: null, monthsLeft: null, perMonth: null, ended: false };
   const daysLeft = daysBetween(today, t.promoEnd);
   const monthsLeft = daysLeft <= 0 ? 0 : Math.max(1, Math.ceil(daysLeft / 30.44));
@@ -255,13 +360,16 @@ export function fitMinimumRule(checks: MinimumCheck[]): MinimumRule[] {
  *    month and is billed with the instalment, on a plan the bank keeps in its balance. The amount due has it on top of
  *    the balance less the plan still to come. (Plan fees are in the balance already: in the plan's amount, or listed.)
  */
-export function plansOnStatement(plans: PlanOnCard[], prevClose: IsoDate, close: IsoDate, txns: { date: IsoDate; amount: number; importId?: string | null }[] = []) {
+export function plansOnStatement(plans: PlanOnCard[], prevClose: IsoDate, close: IsoDate, txns: { id?: string; date: IsoDate; amount: number; importId?: string | null }[] = []) {
   let instalments = 0, fees = 0, unlisted = 0;
+  const paidOn = new Map(txns.filter((t) => t.id).map((t) => [t.id!, t.date]));
   for (const p of plans) {
     const inBalance = !(p.creditDate && p.creditDate <= close) && !(p.purchaseDate && p.purchaseDate > close);
     const s = planSchedule(p);
     for (const x of s.filter((y) => y.date > prevClose && y.date <= close)) {
-      instalments += x.principal + (p.postCharges === false ? 0 : x.interest + x.monthlyFee);
+      // Paid ahead, by a payment made before this statement closed: it isn't asked for again.
+      const paidAhead = !!x.paidBy && (paidOn.get(x.paidBy) ?? '9999') <= close;
+      if (!paidAhead) instalments += x.principal + (p.postCharges === false ? 0 : x.interest + x.monthlyFee);
       if (inBalance && p.postCharges !== false) unlisted += x.interest;
     }
     // The one-time fee: on the day it's charged (the set-up day, when known), else with the first instalment.
