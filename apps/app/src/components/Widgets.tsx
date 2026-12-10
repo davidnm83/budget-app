@@ -315,13 +315,12 @@ function ChartWidget({ t, refresh, cfg, anchor, range }: { t: Theme; refresh: nu
 
 /** Money owed (IDEA-9): each person's balance; tap one for the transactions behind it. */
 function OwedCard({ t, refresh }: { t: Theme; refresh: number }) {
-  const [showTxns, txnSheet] = useTxnSheet();
   const { data } = useLoad(loadOwed, [refresh]);
   if (!data) return <CardShell t={t} title="Money owed"><Skeleton color={t.track} /></CardShell>;
   const open = data.filter((o) => Math.abs(o.balance) >= 0.01), settled = data.length - open.length;
   const toYou = open.filter((o) => o.balance > 0).reduce((s, o) => s + o.balance, 0), fromYou = -open.filter((o) => o.balance < 0).reduce((s, o) => s + o.balance, 0);
   return (
-    <CardShell t={t} title="Money owed" after={txnSheet} head={open.length ? (
+    <CardShell t={t} title="Money owed" head={open.length ? (
       <View style={styles.tiles}>
         <Mini t={t} label="Owed to you" value={money0(toYou)} />
         {fromYou >= 0.01 && <Mini t={t} label="You owe" value={money0(fromYou)} color={t.danger} />}
@@ -330,13 +329,14 @@ function OwedCard({ t, refresh }: { t: Theme; refresh: number }) {
       {!data.length ? <Text style={{ color: t.muted, fontSize: 13 }}>Open a transaction and put a name under “Money owed”: money you paid or lent counts as owed to you, money paid back counts against it.</Text> : (
         <>
           {open.map((o) => (
-            <Pressable key={o.person} onPress={() => showTxns({ title: `Money owed · ${o.person}`, from: o.first, to: o.last, owedBy: o.person })} style={({ hovered }: any) => [styles.between, hovered && { opacity: 0.7 }]}>
+            <Pressable key={o.person} onPress={() => router.navigate({ pathname: '/owed', params: { person: o.person } })} style={({ hovered }: any) => [styles.between, hovered && { opacity: 0.7 }]}>
               <Text style={{ color: t.text, flex: 1 }} numberOfLines={1}>{o.person}</Text>
               <Text style={{ color: o.balance > 0 ? t.text : t.danger, fontVariant: ['tabular-nums'] }}>{o.balance > 0 ? `owes you ${formatMoney(o.balance)}` : `you owe ${formatMoney(-o.balance)}`}</Text>
             </Pressable>
           ))}
           {!open.length && <Text style={{ color: t.muted, fontSize: 13 }}>All settled.</Text>}
           {settled > 0 && <Text style={{ color: t.muted, fontSize: 12 }}>{settled} settled</Text>}
+          <Pressable onPress={() => router.navigate('/owed')} hitSlop={6}><Text style={{ color: t.accent, fontWeight: '600', fontSize: 13 }}>Everyone and their history</Text></Pressable>
         </>
       )}
     </CardShell>

@@ -44,3 +44,79 @@ export async function loadOwed(): Promise<Owed[]> {
   }
   return [...by.values()].sort((a, b) => (Math.abs(b.balance) >= 0.01 ? 1 : 0) - (Math.abs(a.balance) >= 0.01 ? 1 : 0) || Math.abs(b.balance) - Math.abs(a.balance));
 }
+
+/** A person with money owed: their e-Transfer names (to suggest their transactions) and suggestions turned down. */
+export interface IouPerson { id: string; name: string; matches: string[]; ignored: string[] }
+const personOf = (r: any): IouPerson => ({ id: r.id, name: r.name, matches: r.matches ?? [], ignored: r.ignored ?? [] });
+
+/** Everyone saved as a person; none (quietly) before the migration has run. */
+export async function loadPeople(): Promise<IouPerson[]> {
+  const { data, error } = await supabase.from('iou_people').select('id, name, matches, ignored').order('name');
+  if (error) return [];
+  return ((data ?? []) as any[]).map(personOf);
+}
+
+/** The person's record, made the first time it's needed. */
+export async function personRecord(name: string): Promise<IouPerson> {
+  const { data, error } = await supabase.from('iou_people').select('id, name, matches, ignored').eq('name', name).maybeSingle();
+  if (error) throw new Error(/iou_people/.test(error.message) ? 'This needs the newest database update (supabase db push --remote).' : error.message);
+  if (data) return personOf(data);
+  const made = await supabase.from('iou_people').insert({ name }).select('id, name, matches, ignored').single();
+  if (made.error) throw new Error(made.error.message);
+  return personOf(made.data);
+}
+
+export async function savePerson(p: IouPerson, change: Partial<Pick<IouPerson, 'matches' | 'ignored'>>): Promise<void> {
+  const { error } = await supabase.from('iou_people').update(change).eq('id', p.id);
+  if (error) throw new Error(error.message);
+}
+
+/** Renames a person on every line; to a name already in use, the two become one. */
+export async function renamePerson(from: string, to: string): Promise<void> {
+  const { error } = await supabase.rpc('rename_iou_person', { old_name: from, new_name: to.trim() });
+  if (error) throw new Error(/rename_iou_person/.test(error.message) ? 'This needs the newest database update (supabase db push --remote).' : error.message);
+}
+
+/** A line of a person's money owed: a transaction all of which is theirs, or their part of a split. `owed` is what it adds to what they owe you. */
+export interface OwedLine { txnId: string; date: string; text: string; amount: number; owed: number; split: boolean; balance: number }
+
+/** A person's lines, oldest first, with what they owed after each (a running balance). */
+export async function personLines(name: string): Promise<OwedLine[]> {
+  const text = (t: any) => (t?.merchant || t?.name || '') as string;
+  const [whole, parts] = await Promise.all([
+    supabase.from('transactions').select('id, date, amount, merchant, name').eq('iou_person', name).eq('pending', false).limit(2000),
+    supabase.from('transaction_splits').select('transaction_id, amount, transactions(date, merchant, name, pending)').eq('iou_person', name).limit(2000),
+  ]);
+  if (whole.error) throw new Error(whole.error.message);
+  const lines = [
+    ...((whole.data ?? []) as any[]).map((t) => ({ txnId: t.id, date: t.date, text: text(t), amount: Number(t.amount), split: false })),
+    ...((parts.data ?? []) as any[]).filter((p) => p.transactions && !p.transactions.pending)
+      .map((p) => ({ txnId: p.transaction_id, date: p.transactions.date, text: text(p.transactions), amount: Number(p.amount), split: true })),
+  ].sort((a, b) => a.date.localeCompare(b.date));
+  let balance = 0;
+  return lines.map((l) => { balance = round2(balance - l.amount); return { ...l, owed: round2(-l.amount), balance }; });
+}
+
+/** A transaction that may be theirs: its text has one of their e-Transfer names, and it isn't money owed or split yet. */
+export interface Suggestion { id: string; date: string; text: string; amount: number; account: string | null }
+
+export async function suggestionsFor(p: IouPerson, days = 400): Promise<Suggestion[]> {
+  const words = p.matches.map((m) => m.trim()).filter(Boolean);
+  if (!words.length) return [];
+  const pat = (w: string) => `*${w.replace(/[*,()"\\]/g, ' ').trim()}*`;
+  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  const { data, error } = await supabase.from('transaction_list').select('id, date, amount, display_name, name, account_name, category_name, split_count')
+    .or(words.flatMap((w) => [`name.ilike.${pat(w)}`, `display_name.ilike.${pat(w)}`]).join(',')).eq('pending', false).gte('date', since).order('date', { ascending: false }).limit(300);
+  if (error) throw new Error(error.message);
+  const ignored = new Set(p.ignored);
+  return ((data ?? []) as any[])
+    .filter((r) => !ignored.has(r.id) && !(r.split_count > 0) && r.category_name !== OWED_CATEGORY)
+    .map((r) => ({ id: r.id, date: r.date, text: r.display_name || r.name, amount: Number(r.amount), account: r.account_name ?? null }));
+}
+
+/** Files all of a transaction as money owed with the person (money out: owed to you; money in: paid back). */
+export async function fileOwed(txnId: string, person: string): Promise<void> {
+  const cat = await owedCategory();
+  const { error } = await supabase.from('transactions').update({ category_id: cat, category_source: 'manual', is_transfer: true, iou_person: person }).eq('id', txnId);
+  if (error) throw new Error(error.message);
+}

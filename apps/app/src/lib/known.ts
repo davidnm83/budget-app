@@ -34,6 +34,9 @@ export async function knownPeople(): Promise<string[]> {
     if (error) return [];
     const count = new Map<string, number>();
     for (const r of [...(data ?? []), ...(splits.data ?? [])] as { iou_person: string }[]) count.set(r.iou_person, (count.get(r.iou_person) ?? 0) + 1);
+    // People added on the Money owed page, before they have a line.
+    const saved = await supabase.from('iou_people').select('name');
+    for (const r of (saved.data ?? []) as { name: string }[]) if (!count.has(r.name)) count.set(r.name, 0);
     people = [...count.entries()].sort((a, b) => b[1] - a[1]).map(([x]) => x);
   }
   return people;

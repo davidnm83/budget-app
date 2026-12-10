@@ -25,6 +25,7 @@ const PAGES: Item[] = [
   { icon: 'flag-outline', label: 'Goals', href: '/goals' },
   { icon: 'card-outline', label: 'Credit cards', href: '/credit' },
   { icon: 'bag-handle-outline', label: 'Pay later', href: '/paylater' },
+  { icon: 'people-outline', label: 'Money owed', href: '/owed' },
   { icon: 'car-outline', label: 'Car & loans', href: '/loans' },
   { icon: 'bar-chart-outline', label: 'Reports', href: '/reports' },
 ];
