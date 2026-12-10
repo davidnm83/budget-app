@@ -33,8 +33,18 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
         <Text style={[styles.h, { color: t.muted }]}>BALANCE TRANSFERS</Text>
         <Pressable onPress={() => setForm('new')} hitSlop={8}><Text style={{ color: t.accent, fontWeight: '600' }}>Add a transfer</Text></Pressable>
       </View>
-      {!!shown.length && <Text style={{ color: t.muted, fontSize: 12 }}>What's left follows how most Canadian cards share out a payment: the minimum's interest and fees first, the rest of the minimum to the lowest rate, and anything above it to the highest rate (the card's own balance), then the transfers. An estimate; enter a statement's figure on a transfer to correct it.</Text>}
+      {!!shown.length && <Text style={{ color: t.muted, fontSize: 12 }}>What's left follows how most Canadian cards share out a payment: the minimum's interest and fees first, the rest of the minimum to the lowest rate, and anything above it to the highest rate (the card's own balance), then the transfers. Each statement's purchase interest (with the card's rate) tells about how much of the balance is at the regular rate; the transfers hold the rest. An estimate; enter a statement's figure on a transfer to correct it.</Text>}
       {!shown.length && <Text style={{ color: t.muted, fontSize: 13 }}>Moving a balance to another card, usually at a low rate for a while? Add it as it happens or afterwards, and see what a month clears it before the rate goes up.</Text>}
+      {[...new Set(shown.map((x) => x.toAccountId))].map((id) => {
+        const r = shown.find((x) => x.toAccountId === id && x.regular)?.regular;
+        if (!r) return null;
+        return (
+          <Text key={`r${id}`} style={{ color: t.muted, fontSize: 12 }}>
+            {name(id)}: about <Text style={{ color: t.text, fontWeight: '600' }}>{formatMoney(r.now)}</Text> on purchases at the regular rate now
+            {r.close ? ` (from the ${formatMoney(r.interest)} interest on the ${shortDate(r.close)} statement: about ${money0(r.atClose ?? 0)} carried then)` : ' (no statement interest to go by yet)'}.
+          </Text>
+        );
+      })}
       {shown.map((x) => {
         const g = transferProgress(x, owed(x.toAccountId), now);
         const total = x.amount + x.fee;

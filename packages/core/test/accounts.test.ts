@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
+import { cardStatement, statementDate, plansBilled, fitMinimumRule, minimumPayment, minimumRuleText, statementCharges, transfersOnStatement, findTransferTxns, radarTransfers, transferProgress, transferLedger, leftOn, regularFromInterest, statementInterest, cardCycle, cardInterest, cardStatus, loanSummary, monthlyFlow, utilization } from '../src/index.ts';
 
 describe('loan payoff', () => {
   const txns = [
@@ -212,5 +212,32 @@ describe('a refund on a card', () => {
     expect(st.paidSince).toBe(100);
     expect(st.spentThisCycle).toBe(66);
     expect(st.statementLeft).toBe(400);
+  });
+});
+
+describe('the regular balance from a statement\'s interest', () => {
+  it('works back from the interest and the rate', () => {
+    expect(regularFromInterest(9.15, 20.99, 30)).toBeCloseTo(530.4, 0);
+    expect(regularFromInterest(0, 20.99, 30)).toBeNull();
+    expect(regularFromInterest(9.15, null, 30)).toBeNull();
+    expect(statementInterest([{ date: '2026-11-20', amount: -9.15, name: 'PURCHASE INTEREST' }, { date: '2026-11-20', amount: -6.78, name: 'PLAN FEE' },
+      { date: '2026-11-20', amount: -2, name: 'INTEREST', importId: 'plan:x:1' }], '2026-10-20', '2026-11-20')).toBe(9.15);
+  });
+
+  it('leaves the transfers what the card owes past it', () => {
+    // A card owing 1000 of its own takes a 1700 transfer; payments of 500 and 300. The August statement's interest says 600 is still regular.
+    const t = { id: 'a', fromAccountId: 'x', toAccountId: 'card', amount: 1700, fee: 0, date: '2026-07-16', promoApr: 0, promoEnd: '2027-07-16', inTxnId: 'a-in' };
+    const txns = [
+      { id: 'a-in', date: '2026-07-16', amount: -1700, name: 'BALANCE TRANSFER' },
+      { id: 'p1', date: '2026-07-20', amount: 500, name: 'PAYMENT' },
+      { id: 'p2', date: '2026-08-20', amount: 300, name: 'PAYMENT' },
+    ];
+    const base = { transfers: [t], txns, owedNow: 1900, closes: ['2026-07-15', '2026-08-15'], partsAt: () => ({ core: 10, rest: 0 }), today: '2026-08-31' };
+    // Without it: the payments all go to the regular balance (but the $10s).
+    expect(leftOn(transferLedger(base).get('a'), '2026-08-31')).toBe(1680);
+    // With it: on Aug 15 the card owed 2200, 600 of it regular, so 1600 on the transfer; then $10 more.
+    const h = transferLedger({ ...base, regularAt: (c) => (c === '2026-08-15' ? 600 : null) });
+    expect(leftOn(h.get('a'), '2026-08-15')).toBe(1600);
+    expect(leftOn(h.get('a'), '2026-08-31')).toBe(1590);
   });
 });

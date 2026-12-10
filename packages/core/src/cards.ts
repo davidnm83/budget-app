@@ -193,6 +193,8 @@ export function transferLedger(o: {
   partsAt?: (close: IsoDate, owedAtClose: number) => { core: number; rest: number };
   /** Plan purchases and credits, and the like: not payments. */
   moves?: Set<string>;
+  /** The card's regular (non-promo) balance at a statement close, when it can be told (see regularFromInterest); the transfers make up the rest. */
+  regularAt?: (close: IsoDate) => number | null;
   today: IsoDate;
 }): Map<string, TransferLeft[]> {
   const out = new Map<string, TransferLeft[]>();
@@ -244,6 +246,22 @@ export function transferLedger(o: {
     // Never more on the transfers than the balance leaves room for (a credit the app can't place, a missed transaction).
     const room = round2(owed - held(d));
     if (sum() > room + 0.004) payInto(highFirst, round2(sum() - Math.max(0, room)));
+    // A statement whose interest tells the regular balance: the transfers hold the rest of what's owed (never more than they started at).
+    // (A figure typed in from that statement wins.)
+    const regular = closes.has(d) && o.regularAt && !list.some((t) => t.leftOn === d && t.leftAmount != null) ? o.regularAt(d) : null;
+    if (regular != null) {
+      const target = round2(Math.max(0, owed - held(d) - regular)), have = sum();
+      if (have > target + 0.004) payInto(highFirst, round2(have - target));
+      else if (have < target - 0.004) {
+        let more = round2(target - have);
+        for (const t of [...highFirst].reverse()) {
+          if (more <= 0.004) break;
+          const has = seg.get(t.id); if (has == null) continue;
+          const up = Math.min(more, round2(t.amount + t.fee - has));
+          if (up > 0) { seg.set(t.id, round2(has + up)); more = round2(more - up); }
+        }
+      }
+    }
     if (closes.has(d)) { const m = o.partsAt ? o.partsAt(d, owed) : { core: 0, rest: 0 }; core = Math.max(0, m.core); rest = Math.max(0, m.rest); }
     for (const [id, left] of seg) {
       const h = out.get(id) ?? [];
@@ -252,6 +270,23 @@ export function transferLedger(o: {
     }
   }
   return out;
+}
+
+/**
+ * The regular balance a statement's purchase interest points to: interest is charged daily on it, so
+ * interest ÷ (rate ÷ 365 × days) is about what was carried on average through the cycle. Null without
+ * interest (the statement before was paid in full, so it can't be told) or without a rate.
+ */
+export function regularFromInterest(interest: number, apr: number | null | undefined, cycleDays: number): number | null {
+  if (!(interest > 0) || !apr || !(cycleDays > 0)) return null;
+  return round2(interest / ((apr / 100 / 365) * cycleDays));
+}
+
+/** Interest charged on a statement (by name), apart from a payment plan's own and the given transactions (a transfer's). */
+export function statementInterest(txns: { id?: string; date: IsoDate; amount: number; name?: string | null; importId?: string | null }[], prevClose: IsoDate, close: IsoDate, leaveOut = new Set<string>()): number {
+  return round2(txns.filter((t) => t.date > prevClose && t.date <= close && t.amount < 0 && !t.importId?.startsWith('plan:') && !(t.id && leaveOut.has(t.id))
+    && /interest|int[ée]r[êe]t/i.test(t.name ?? '') && !/balance transfer|transfert de solde|cash advance|avance/i.test(t.name ?? ''))
+    .reduce((s, t) => s - t.amount, 0));
 }
 
 export interface TransferProgress {

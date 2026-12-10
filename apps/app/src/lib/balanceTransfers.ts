@@ -2,7 +2,7 @@
 // credit on the old card, the charge and fee on the new one) once the banks list them. The two sides
 // become a transfer pair under "Balance transfer", so they count as neither spending nor income;
 // the fee stays a charge.
-import { addDays, cardCycle, findTransferTxns, minimumPayment, planHeld, plansOnStatement, round2, statementCharges, transferLedger, type BalanceTransfer } from '@budget-app/core';
+import { addDays, cardCycle, daysBetween, findTransferTxns, leftOn, minimumPayment, planHeld, plansOnStatement, regularFromInterest, round2, statementCharges, statementInterest, transferLedger, type BalanceTransfer } from '@budget-app/core';
 import { isOffline } from './offline';
 import { supabase } from './supabase';
 
@@ -10,6 +10,8 @@ export interface CardTransfer extends BalanceTransfer {
   closedOn: string | null;
   /** What was left of it on a statement, as the bank shows it (the end of `leftOn`): payments are shared out from there. */
   leftAmount?: number | null; leftOn?: string | null;
+  /** The card's regular balance now as the app works it out, and the statement interest it was last set from (the same on each of a card's transfers). */
+  regular?: { now: number; close: string | null; interest: number; atClose: number | null };
 }
 export type TransferInput = Omit<CardTransfer, 'id'>;
 const CATEGORY = 'Balance transfer';
@@ -50,7 +52,7 @@ async function withHistory(list: CardTransfer[]): Promise<void> {
   if (!cards.length) return;
   const from = addDays(open.reduce((m, t) => (t.date < m ? t.date : m), now), -40);
   const [{ data: accts }, { data: rows }] = await Promise.all([
-    supabase.from('account_balances').select('id, balance, statement_day, due_day').in('id', cards),
+    supabase.from('account_balances').select('id, balance, statement_day, due_day, apr').in('id', cards),
     supabase.from('transactions').select('id, account_id, date, amount, name, import_id').in('account_id', cards).gte('date', from).eq('pending', false).limit(5000),
   ]);
   const { loadMinimums, onStatementDays } = await import('./cardMinimums');
@@ -69,9 +71,20 @@ async function withHistory(list: CardTransfer[]): Promise<void> {
     }
     const prevOf = (close: string) => cardCycle(close, a.statement_day, a.due_day, !!m?.mondays).prevClose;
     const rule = m?.rule ?? undefined;
+    // Each statement's purchase interest tells the regular balance at its close (with the card's rate).
+    const own = new Set(mine.flatMap((t) => [t.inTxnId, t.outTxnId, t.feeTxnId]).filter(Boolean) as string[]);
+    let last: { close: string; interest: number; atClose: number } | null = null;
+    const regularAt = (close: string) => {
+      const prev = prevOf(close);
+      const interest = statementInterest(v.txns, prev, close, own);
+      const r = regularFromInterest(interest, a.apr == null ? null : Number(a.apr), daysBetween(prev, close));
+      if (r != null) last = { close, interest, atClose: r };
+      return r;
+    };
     const ledger = transferLedger({
       transfers: mine, txns: v.txns, owedNow: Math.max(0, Number(a.balance ?? 0)), heldOn, closes, today: now,
       moves: new Set(v.plans.flatMap((p) => [p.purchaseTxnId, p.creditTxnId]).filter(Boolean) as string[]),
+      regularAt: a.statement_day && a.due_day ? regularAt : undefined,
       partsAt: (close, owed) => {
         const prev = prevOf(close);
         const charges = statementCharges(v.txns, prev, close);
@@ -82,7 +95,11 @@ async function withHistory(list: CardTransfer[]): Promise<void> {
         return { core: round2(minimum - rest), rest: round2(rest) };
       },
     });
-    for (const t of mine) t.history = ledger.get(t.id);
+    const owedNow = Math.max(0, Number(a.balance ?? 0));
+    const onTransfers = mine.reduce((s, t) => s + (leftOn(ledger.get(t.id), now) ?? 0), 0);
+    const seen = last as { close: string; interest: number; atClose: number } | null;
+    const regular = { now: round2(Math.max(0, owedNow - heldOn(now) - onTransfers)), close: seen?.close ?? null, interest: seen?.interest ?? 0, atClose: seen?.atClose ?? null };
+    for (const t of mine) { t.history = ledger.get(t.id); t.regular = regular; }
   }
 }
 
