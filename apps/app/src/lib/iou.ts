@@ -7,7 +7,7 @@ import { supabase } from './supabase';
 
 export const OWED_CATEGORY = 'Money owed';
 
-export interface Owed { person: string; balance: number; count: number; last: string; ids: string[] }
+export interface Owed { person: string; balance: number; count: number; first: string; last: string; ids: string[] }
 
 /** The "Money owed" category, made the first time it's needed. */
 export async function owedCategory(): Promise<string> {
@@ -38,8 +38,8 @@ export async function loadOwed(): Promise<Owed[]> {
   }
   const by = new Map<string, Owed>();
   for (const r of rows) {
-    const o = by.get(r.person) ?? { person: r.person, balance: 0, count: 0, last: r.date, ids: [] };
-    o.balance = round2(o.balance - r.amount); o.count++; o.last = r.date > o.last ? r.date : o.last; o.ids.push(r.id);
+    const o = by.get(r.person) ?? { person: r.person, balance: 0, count: 0, first: r.date, last: r.date, ids: [] };
+    o.balance = round2(o.balance - r.amount); o.count++; o.last = r.date > o.last ? r.date : o.last; o.first = r.date && r.date < o.first ? r.date : o.first; o.ids.push(r.id);
     by.set(r.person, o);
   }
   return [...by.values()].sort((a, b) => (Math.abs(b.balance) >= 0.01 ? 1 : 0) - (Math.abs(a.balance) >= 0.01 ? 1 : 0) || Math.abs(b.balance) - Math.abs(a.balance));

@@ -27,6 +27,8 @@ export interface TxnQuery {
   ids?: string[];
   /** Leave out transfers between your own accounts (default for category and group views). */
   noTransfers?: boolean;
+  /** Only what this person owes (money owed): their lines alone, not the rest of a split they share. */
+  owedBy?: string;
 }
 
 interface Line { transaction_id: string; date: string; amount: number; merchant: string; kind: string }
@@ -46,6 +48,12 @@ export function TxnSheet({ q, onClose }: { q: TxnQuery; onClose: () => void }) {
 
   useEffect(() => {
     (async () => {
+      if (q.owedBy) {
+        const { lines, error } = await owedLines(q.owedBy);
+        if (error) setError(error);
+        setLines(lines);
+        return;
+      }
       let s = supabase.from('transaction_lines').select('transaction_id, date, amount, merchant, kind')
         .gte('date', q.from).lte('date', q.to).order('date', { ascending: false }).limit(1000);
       if (q.category === 'none') s = s.is('category_id', null).neq('kind', 'transfer');
@@ -98,6 +106,21 @@ export function TxnSheet({ q, onClose }: { q: TxnQuery; onClose: () => void }) {
       )}
     </Sheet>
   );
+}
+
+/** A person's money owed, line by line: transactions all of which is theirs, and their parts of splits. */
+async function owedLines(person: string): Promise<{ lines: Line[]; error: string }> {
+  const merchant = (t: any) => (t?.merchant || t?.name || '') as string;
+  const [whole, parts] = await Promise.all([
+    supabase.from('transactions').select('id, date, amount, merchant, name').eq('iou_person', person).eq('pending', false).order('date', { ascending: false }).limit(1000),
+    supabase.from('transaction_splits').select('transaction_id, amount, transactions(date, merchant, name, pending)').eq('iou_person', person).limit(1000),
+  ]);
+  const lines: Line[] = [
+    ...((whole.data ?? []) as any[]).map((t) => ({ transaction_id: t.id, date: t.date, amount: Number(t.amount), merchant: merchant(t), kind: 'transfer' })),
+    ...((parts.data ?? []) as any[]).filter((p) => p.transactions && !p.transactions.pending)
+      .map((p) => ({ transaction_id: p.transaction_id, date: p.transactions.date, amount: Number(p.amount), merchant: merchant(p.transactions), kind: 'transfer' })),
+  ].sort((a, b) => b.date.localeCompare(a.date));
+  return { lines, error: whole.error?.message ?? parts.error?.message ?? '' };
 }
 
 const styles = StyleSheet.create({

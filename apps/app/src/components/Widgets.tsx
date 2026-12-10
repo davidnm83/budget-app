@@ -328,7 +328,7 @@ function OwedCard({ t, refresh }: { t: Theme; refresh: number }) {
       {!data.length ? <Text style={{ color: t.muted, fontSize: 13 }}>Open a transaction and put a name under “Money owed”: money you paid or lent counts as owed to you, money paid back counts against it.</Text> : (
         <>
           {open.map((o) => (
-            <Pressable key={o.person} onPress={() => showTxns({ title: `Money owed · ${o.person}`, from: '1900-01-01', to: '9999-12-31', ids: o.ids })} style={({ hovered }: any) => [styles.between, hovered && { opacity: 0.7 }]}>
+            <Pressable key={o.person} onPress={() => showTxns({ title: `Money owed · ${o.person}`, from: o.first, to: o.last, owedBy: o.person })} style={({ hovered }: any) => [styles.between, hovered && { opacity: 0.7 }]}>
               <Text style={{ color: t.text, flex: 1 }} numberOfLines={1}>{o.person}</Text>
               <Text style={{ color: o.balance > 0 ? t.text : t.danger, fontVariant: ['tabular-nums'] }}>{o.balance > 0 ? `owes you ${formatMoney(o.balance)}` : `you owe ${formatMoney(-o.balance)}`}</Text>
             </Pressable>
