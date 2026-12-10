@@ -104,7 +104,7 @@ export function BillForm({ initial, accounts, categories, onClose, onSaved }: {
   const [categoryId, setCategoryId] = useState<string | null>(initial.category_id ?? null);
   const [matchText, setMatchText] = useState(initial.match_text ?? '');
   const [cardId, setCardId] = useState<string | null>((initial as any).card_account_id ?? null);
-  const [cardRule, setCardRule] = useState<'statement' | 'minimum' | 'custom'>((initial as any).card_rule ?? 'statement');
+  const [cardRule, setCardRule] = useState<'statement' | 'minimum' | 'custom' | 'transfers'>((initial as any).card_rule ?? 'statement');
   const [lead, setLead] = useState((initial as any).lead_days ? String((initial as any).lead_days) : '');
   // Payment day notification: unless set on the bill, on for card payments and off for other bills.
   const [remind, setRemind] = useState<boolean | null>((initial as any).remind_on_day ?? null);
@@ -157,7 +157,7 @@ export function BillForm({ initial, accounts, categories, onClose, onSaved }: {
       <Segmented value={kind} onChange={setKind} options={[{ value: 'bill', label: 'Bill' }, { value: 'income', label: 'Income' }]} />
       <Field t={t} label="Name"><TextInput value={name} onChangeText={setName} placeholder="e.g. Phone bill" placeholderTextColor={t.muted} style={input} /></Field>
       {kind === 'bill' && accounts.some((a) => a.type === 'credit') && (
-        <Field t={t} label="Credit card payment?" hint={cardId ? 'The amount follows the card: its statement (set the closing and due days on the card’s Details), an estimated minimum, or a fixed amount.' : undefined}>
+        <Field t={t} label="Credit card payment?" hint={cardId ? 'The amount follows the card: its statement (set the closing and due days on the card’s Details), an estimated minimum, its balance transfer plan, or a fixed amount.' : undefined}>
           <View style={styles.chips}>
             <Chip label="No" on={!cardId} onPress={() => setCardId(null)} />
             {accounts.filter((a) => a.type === 'credit').map((a) => (
@@ -173,10 +173,13 @@ export function BillForm({ initial, accounts, categories, onClose, onSaved }: {
           </View>
           {cardId && (
             <View style={styles.chips}>
-              {([['statement', 'Statement balance'], ['minimum', 'Minimum (est.)'], ['custom', 'Fixed amount']] as const).map(([k, l]) => (
+              {([['statement', 'Statement balance'], ['minimum', 'Minimum (est.)'], ['transfers', 'Transfer plan'], ['custom', 'Fixed amount']] as const).map(([k, l]) => (
                 <Chip key={k} label={l} on={cardRule === k} onPress={() => setCardRule(k)} />
               ))}
             </View>
+          )}
+          {cardId && cardRule === 'transfers' && (
+            <Text style={{ color: t.muted, fontSize: 12 }}>Follows the card's balance transfer plan: what you'll pay a month (set on the goal or the Balance transfers card), else the app's steady amount, until the last promo ends; then the statement balance.</Text>
           )}
         </Field>
       )}

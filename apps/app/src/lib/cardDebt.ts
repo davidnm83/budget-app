@@ -6,7 +6,7 @@
 // spending under the debt category, and the same back under the payment's transfer category. The payment and
 // its other side stay as they are. Rows carry import_id "debt:<payment id>" and come in unreviewed.
 import * as core from '@budget-app/core';
-import { addDays, cardCycle, debtPaydown, formatMoney, isCardPayment, shortDate, statementDate } from '@budget-app/core';
+import { addDays, cardCycle, debtPaydownDetail, formatMoney, isCardPayment, shortDate, statementDate } from '@budget-app/core';
 import { isOffline } from './offline';
 import { today } from './plan';
 import { supabase } from './supabase';
@@ -50,7 +50,7 @@ export async function syncDebt(): Promise<number> {
   if (isOffline()) return 0;
   const accts = await supabase.from('accounts').select('id, name, statement_day, due_day, debt_category_id, debt_from, close_weekend_monday').eq('type', 'credit');
   if (accts.error) return 0; // before the migration
-  const { data: existing, error } = await supabase.from('transactions').select('id, account_id, import_id, transaction_splits(category_id, amount)').like('import_id', 'debt:%');
+  const { data: existing, error } = await supabase.from('transactions').select('id, account_id, import_id, notes, transaction_splits(category_id, amount)').like('import_id', 'debt:%');
   fail(error);
   const rows = (existing ?? []) as any[];
   const on = ((accts.data ?? []) as any[]).filter((a) => a.debt_category_id && a.statement_day && a.due_day);
@@ -63,9 +63,11 @@ export async function syncDebt(): Promise<number> {
   const kindOf = new Map(cats.map((c) => [c.id, c.kind]));
   const moving = new Set(cats.filter((c) => NOT_PAYMENTS.has(c.name.toLowerCase())).map((c) => c.id));
   const [{ data: bts }, { data: plans }] = await Promise.all([
-    supabase.from('balance_transfers').select('out_transaction_id'),
+    supabase.from('balance_transfers').select('out_transaction_id, in_transaction_id'),
     supabase.from('payment_plans').select('credit_transaction_id'),
   ]);
+  // A balance transfer's charge on the card is debt moved over, never spending, whatever its category.
+  const moved = new Set((bts ?? []).map((r: any) => r.in_transaction_id).filter(Boolean));
   const skip = new Set([...(bts ?? []).map((r: any) => r.out_transaction_id), ...(plans ?? []).map((r: any) => r.credit_transaction_id)].filter(Boolean));
   const { loadMinimums } = await import('./cardMinimums');
   const minimums = await loadMinimums().catch(() => new Map());
@@ -81,7 +83,7 @@ export async function syncDebt(): Promise<number> {
     for (let c = cardCycle(now, a.statement_day, a.due_day, mondays); c.lastClose >= since; c = cardCycle(c.prevClose, a.statement_day, a.due_day, mondays)) closes.unshift(c.lastClose);
     const [tx, lines] = await Promise.all([
       supabase.from('transactions').select('id, date, amount, name, merchant, is_transfer, import_id, category_id, pending').eq('account_id', a.id).gte('date', since).limit(5000),
-      supabase.from('transaction_lines').select('transaction_id, date, amount, kind').eq('account_id', a.id).gte('date', since).limit(10000),
+      supabase.from('transaction_lines').select('transaction_id, date, amount, kind, merchant').eq('account_id', a.id).gte('date', since).limit(10000),
     ]);
     fail(tx.error); fail(lines.error);
     const txns = (tx.data ?? []) as any[];
@@ -90,12 +92,25 @@ export async function syncDebt(): Promise<number> {
     const onStatement = (r: any) => (m?.closeDayNext && !r.import_id?.startsWith('plan:') ? statementDate(r.date, a.statement_day, mondays, true) : r.date);
     const spending = ((lines.data ?? []) as any[]).filter((l) => {
       const r = byId.get(l.transaction_id);
-      return l.kind === 'expense' && r && !r.pending && !r.import_id?.startsWith('debt:');
-    }).map((l) => ({ date: onStatement(byId.get(l.transaction_id)), amount: Number(l.amount) }));
+      return l.kind === 'expense' && r && !r.pending && !r.import_id?.startsWith('debt:') && !moved.has(r.id);
+    }).map((l) => ({ date: onStatement(byId.get(l.transaction_id)) as string, amount: Number(l.amount), name: (l.merchant as string | null) || 'Unnamed' }));
     const payments = txns.filter((r) => !r.pending && Number(r.amount) > 0 && !skip.has(r.id) && !GENERATED.test(r.import_id ?? '')
       && !(r.category_id && (moving.has(r.category_id) || kindOf.get(r.category_id) !== 'transfer'))
       && isCardPayment({ amount: Number(r.amount), name: r.name, transfer: r.is_transfer }));
-    const debt = debtPaydown({ payments: payments.map((p) => ({ id: p.id, date: p.date, amount: Number(p.amount) })), spending, closes, from });
+    const detail = debtPaydownDetail({ payments: payments.map((p) => ({ id: p.id, date: p.date, amount: Number(p.amount) })), spending, closes, from });
+    const debt = new Map([...detail].map(([id, x]) => [id, x.debt]));
+    // The note: which statement the payment paid, and the spending on it that came first (largest first), to check it by.
+    const noteFor = (p: any) => {
+      const x = detail.get(p.id)!;
+      const on = spending.filter((l) => (!x.prevClose || l.date > x.prevClose) && l.date <= x.close);
+      const by = new Map<string, number>();
+      for (const l of on) by.set(l.name, (by.get(l.name) ?? 0) - l.amount);
+      const items = [...by].filter(([, v]) => Math.abs(v) >= 0.005).sort((a, b) => b[1] - a[1]);
+      const total = items.reduce((t, [, v]) => t + v, 0);
+      const list = items.slice(0, 8).map(([n, v]) => `${n} ${formatMoney(v)}`).join('; ') + (items.length > 8 ? `; and ${items.length - 8} more` : '');
+      const earlier = x.covered - Math.max(0, total) > 0.004 ? ` It also covered ${formatMoney(x.covered - Math.max(0, total))} left unpaid from earlier statements.` : '';
+      return `The ${formatMoney(Number(p.amount))} payment on ${shortDate(p.date)} paid the ${shortDate(x.close)} statement. Its spending came first: ${formatMoney(Math.max(0, total))}${list ? ` (${list})` : ''}.${earlier} The other ${formatMoney(x.debt)} paid down older debt.`;
+    };
     const mine = rows.filter((r) => r.account_id === a.id);
     // Rows for payments that are gone, now before the start, or now pay nothing down.
     const stale = mine.filter((r) => !((debt.get(r.import_id.slice(5)) ?? 0) > 0.004)).map((r) => r.id);
@@ -109,14 +124,13 @@ export async function syncDebt(): Promise<number> {
         const parts = (have.transaction_splits ?? []) as any[];
         const same = parts.length === 2 && parts.some((s) => s.category_id === a.debt_category_id && Math.abs(Number(s.amount) + d) < 0.005)
           && parts.some((s) => s.category_id === payCat && Math.abs(Number(s.amount) - d) < 0.005);
-        if (same) continue;
+        if (same) { if (have.notes !== noteFor(p)) fail((await supabase.from('transactions').update({ notes: noteFor(p) }).eq('id', have.id)).error); continue; }
         fail((await supabase.from('transactions').delete().eq('id', have.id)).error);
       }
-      const amount = Number(p.amount);
       const t = await supabase.from('transactions').insert({
         account_id: a.id, date: p.date, ...money, amount: 0, merchant: a.name, source: 'manual', category_source: 'manual', reviewed: false, import_id: key,
         name: `${a.name} payment · ${formatMoney(d)} paid down debt`,
-        notes: `${formatMoney(d)} of the ${formatMoney(amount)} payment on ${shortDate(p.date)} went past the spending on the statement it paid, so it paid down older debt.`,
+        notes: noteFor(p),
       }).select('id').single();
       if (t.error) { if (t.error.code === '23505') continue; throw new Error(t.error.message); }
       const parts = await supabase.from('transaction_splits').insert([

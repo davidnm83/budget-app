@@ -85,6 +85,16 @@ async function resolveCardBills(list: (Recurring & { card_account_id?: string | 
   return list.map((r) => {
     if (!r.card_account_id || !r.card_rule || r.card_rule === 'custom' || !due.has(r.card_account_id)) return r;
     const full = due.get(r.card_account_id)!;
+    // The card's balance transfer plan: your monthly amount, else the steady plan's steps, until the last promo ends; then the statement.
+    const plan = r.card_rule === 'transfers' ? transfers.find((x) => x.toAccountId === r.card_account_id && !x.closedOn && x.plan)?.plan : undefined;
+    if (plan && (plan.chosen || plan.steps.length)) {
+      // A stepped plan's earlier stretches go by date; the bill's own amount is the last stretch's (and stays so after it).
+      const steps = plan.chosen ? [] : plan.steps.slice(0, -1).map((x) => ({ date: x.until, amount: -x.perMonth }));
+      const last = plan.chosen ? plan.chosen.amount : plan.steps[plan.steps.length - 1].perMonth;
+      // Statements already due keep what they asked for; from the next due date on, the plan.
+      const until = [...(paid.get(r.card_account_id) ?? []).filter((p) => p.due < now).map((p) => ({ date: addDays(p.due, 3), amount: -p.full })), ...steps];
+      return { ...r, amount: -last, estimated: true, amount_until: until.length ? until : null };
+    }
     const amount = r.card_rule === 'minimum' ? mins.get(r.card_account_id) ?? minimumPayment(full, minimums.get(r.card_account_id)?.rule ?? undefined) : full;
     // Occurrences for earlier statements (and the last one, once paid) keep what each asked for; later ones follow the balance.
     const until = (paid.get(r.card_account_id) ?? []).map((p) => ({ date: addDays(p.due, 3), amount: -(r.card_rule === 'minimum' ? p.minimum : p.full) }));

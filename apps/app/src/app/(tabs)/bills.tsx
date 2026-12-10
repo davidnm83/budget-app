@@ -8,7 +8,7 @@ import { UNDER_BAR } from '@/lib/layout';
 import { Tile } from '@/components/Tile';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import {
-  addDays, addMonths, daysBetween, detectRecurring, formatMoney, matchChanged, matchDues, monthEnd, monthName, monthOf, normalizeDescription,
+  addDays, addMonths, amountOn, daysBetween, detectRecurring, formatMoney, matchChanged, matchDues, monthEnd, monthName, monthOf, normalizeDescription,
   occurrences, shortDate, type Recurring, type RecurringSuggestion,
 } from '@budget-app/core';
 import { useFocusEffect } from 'expo-router';
@@ -66,9 +66,9 @@ export default function Bills({ mode = 'month', month: monthProp, embedded }: { 
       const list = b.filter((x) => x.active).flatMap((bill) => occurrences(bill, month, end).map((date) => ({ key: `${bill.id}|${date}`, bill, date })));
       const ids = [...new Set(b.map((x) => x.account_id).filter(Boolean) as string[])];
       const posted = await loadPosted(ids.length ? ids : a.map((x) => x.id), addDays(month, -5), addDays(end, 5));
-      const m = matchDues(list.map((d) => ({ key: d.key, date: d.date, amount: d.bill.amount, accountId: d.bill.account_id, matchText: d.bill.match_text, estimated: d.bill.estimated })), posted);
+      const m = matchDues(list.map((d) => ({ key: d.key, date: d.date, amount: amountOn(d.bill, d.date), accountId: d.bill.account_id, matchText: d.bill.match_text, estimated: d.bill.estimated })), posted);
       const byId = new Map(posted.map((p) => [p.id, p]));
-      const asDues = list.map((d) => ({ key: d.key, date: d.date, amount: d.bill.amount, accountId: d.bill.account_id, matchText: d.bill.match_text, estimated: d.bill.estimated }));
+      const asDues = list.map((d) => ({ key: d.key, date: d.date, amount: amountOn(d.bill, d.date), accountId: d.bill.account_id, matchText: d.bill.match_text, estimated: d.bill.estimated }));
       const ch = matchChanged(asDues, posted, m);
       setDues(list.map((d) => ({ ...d, txn: m.has(d.key) ? byId.get(m.get(d.key)!)! : ch.has(d.key) ? byId.get(ch.get(d.key)!)! : null, changed: ch.has(d.key) })).sort((x, y) => x.date.localeCompare(y.date)));
     } catch (e) {
@@ -103,8 +103,8 @@ export default function Bills({ mode = 'month', month: monthProp, embedded }: { 
   const now = today();
   const billsDue = dues.filter((d) => d.bill.kind === 'bill');
   const incomeDue = dues.filter((d) => d.bill.kind === 'income');
-  const toPay = billsDue.filter((d) => !d.txn).reduce((s, d) => s - d.bill.amount, 0);
-  const totalBills = billsDue.reduce((s, d) => s - (d.txn ? d.txn.amount : d.bill.amount), 0);
+  const toPay = billsDue.filter((d) => !d.txn).reduce((s, d) => s - amountOn(d.bill, d.date), 0);
+  const totalBills = billsDue.reduce((s, d) => s - (d.txn ? d.txn.amount : amountOn(d.bill, d.date)), 0);
   // BIL-7: paid for a different amount, or more than 4 days late with nothing seen.
   const flagged = dues.filter((d) => d.changed || (!d.txn && daysBetween(now, d.date) < -4));
   const useAmount = async (d: Due) => {
@@ -137,7 +137,7 @@ export default function Bills({ mode = 'month', month: monthProp, embedded }: { 
             <View style={styles.tiles}>
               <Tile t={t} label="Still to pay" value={formatMoney(toPay)} strong />
               <Tile t={t} label="Bills this month" value={formatMoney(totalBills)} />
-              <Tile t={t} label="Income expected" value={formatMoney(incomeDue.reduce((s, d) => s + (d.txn ? d.txn.amount : d.bill.amount), 0))} />
+              <Tile t={t} label="Income expected" value={formatMoney(incomeDue.reduce((s, d) => s + (d.txn ? d.txn.amount : amountOn(d.bill, d.date)), 0))} />
             </View>
             {!bills.length && (
               <Card style={{ gap: 8 }}>
@@ -150,7 +150,7 @@ export default function Bills({ mode = 'month', month: monthProp, embedded }: { 
                 <Text style={{ color: t.text, fontWeight: '700' }}>{flagged.length} to look at</Text>
                 {flagged.map((d) => (
                   <Text key={d.key} style={{ color: t.muted, fontSize: 13 }}>
-                    {d.changed ? `${d.bill.name}: ${formatMoney(d.txn!.amount)} instead of ${formatMoney(d.bill.amount)}` : `${d.bill.name}: nothing seen since it was due ${shortDate(d.date)}`}
+                    {d.changed ? `${d.bill.name}: ${formatMoney(d.txn!.amount)} instead of ${formatMoney(amountOn(d.bill, d.date))}` : `${d.bill.name}: nothing seen since it was due ${shortDate(d.date)}`}
                   </Text>
                 ))}
               </Card>
@@ -171,7 +171,7 @@ export default function Bills({ mode = 'month', month: monthProp, embedded }: { 
                       {FREQ_LABEL[b.frequency]} from {shortDate(b.start_date)}{b.end_date ? ` until ${shortDate(b.end_date)} ${b.end_date.slice(0, 4)}` : ''} · {accountName(b.account_id)}
                     </Text>
                   </View>
-                  <Text style={{ color: b.amount > 0 ? t.positive : t.text, fontVariant: ['tabular-nums'] }}>{b.estimated ? '≈ ' : ''}{formatMoney(b.amount)}</Text>
+                  <Text style={{ color: b.amount > 0 ? t.positive : t.text, fontVariant: ['tabular-nums'] }}>{b.estimated ? '≈ ' : ''}{formatMoney(amountOn(b, now))}</Text>
                 </Pressable>
               ))}
             </Card>
@@ -235,9 +235,9 @@ function Section({ t, title, dues, now, accountName, onEdit, onUse }: {
                 <Text style={{ color: d.changed ? t.series2 : d.txn ? t.muted : days < 0 ? t.danger : t.muted, fontSize: 12 }} numberOfLines={1}>{status} · {accountName(d.bill.account_id)}</Text>
               </View>
               <View style={{ alignItems: 'flex-end' }}>
-                <Text style={{ color: t.text, fontVariant: ['tabular-nums'] }}>{formatMoney(d.txn ? d.txn.amount : d.bill.amount)}</Text>
-                {d.txn && Math.abs(d.txn.amount - d.bill.amount) >= 0.01 && (
-                  <Text style={{ color: t.muted, fontSize: 12 }}>expected {formatMoney(d.bill.amount)}</Text>
+                <Text style={{ color: t.text, fontVariant: ['tabular-nums'] }}>{formatMoney(d.txn ? d.txn.amount : amountOn(d.bill, d.date))}</Text>
+                {d.txn && Math.abs(d.txn.amount - amountOn(d.bill, d.date)) >= 0.01 && (
+                  <Text style={{ color: t.muted, fontSize: 12 }}>expected {formatMoney(amountOn(d.bill, d.date))}</Text>
                 )}
                 {d.changed && onUse && (
                   <Pressable onPress={() => onUse(d)} hitSlop={6}><Text style={{ color: t.accent, fontSize: 12, fontWeight: '600' }}>Update the bill</Text></Pressable>

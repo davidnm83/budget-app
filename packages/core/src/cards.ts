@@ -593,7 +593,12 @@ export function debtPaydown(o: {
   closes: IsoDate[];
   from: IsoDate;
 }): Map<string, number> {
-  const out = new Map<string, number>();
+  return new Map([...debtPaydownDetail(o)].map(([id, d]) => [id, d.debt]));
+}
+
+/** debtPaydown with how each payment was worked out: the statement it paid, and how much of it covered spending. */
+export function debtPaydownDetail(o: Parameters<typeof debtPaydown>[0]): Map<string, { debt: number; covered: number; close: IsoDate; prevClose: IsoDate | null }> {
+  const out = new Map<string, { debt: number; covered: number; close: IsoDate; prevClose: IsoDate | null }>();
   const closes = [...new Set(o.closes)].sort();
   const pays = o.payments.filter((p) => p.amount > 0).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   const first = pays.find((p) => p.date >= o.from);
@@ -608,7 +613,7 @@ export function debtPaydown(o: {
     for (const p of pays.filter((x) => x.date > close && x.date <= next)) {
       const covers = Math.min(p.amount, owed);
       owed = round2(owed - covers);
-      if (p.date >= o.from) out.set(p.id, round2(p.amount - covers));
+      if (p.date >= o.from) out.set(p.id, { debt: round2(p.amount - covers), covered: round2(covers), close, prevClose: k > 0 ? closes[k - 1] : null });
     }
   }
   return out;

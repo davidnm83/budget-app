@@ -122,7 +122,15 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
   const cardPlan = cardId ? (transfers ?? []).find((x) => x.toAccountId === cardId && x.plan)?.plan : undefined;
   const [pay, setPay] = useState<string | null>(null);
   const payText = pay ?? (cardPlan?.chosen ? String(cardPlan.chosen.amount) : '');
-  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId, pay]);
+  // The card's payment bills in the planner, and whether they follow this plan (card_rule 'transfers').
+  const [bills, setBills] = useState<{ id: string; name: string; card_rule: string | null }[] | null>(null);
+  const [follow, setFollow] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!cardId) { setBills(null); return; }
+    supabase.from('recurring').select('id, name, card_rule').eq('card_account_id', cardId).eq('kind', 'bill').then(({ data }) => setBills((data ?? []) as any[]));
+  }, [cardId]);
+  const follows = follow ?? (!!bills?.length && bills.every((x) => x.card_rule === 'transfers'));
+  const changed = useChanged([kind, name, icon, target, date, accountId, refills, transferId, pay, follow]);
   const input = [styles.input, { color: t.text, borderColor: t.line, backgroundColor: t.card }];
   const visible = accounts.filter((a) => !a.is_hidden);
   const savings = visible.filter((a) => a.type === 'depository' || a.type === 'investment');
@@ -154,6 +162,10 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
           const v = pay.trim() ? parseMoney(pay) : null;
           if (v != null && !(v > 0)) { setError('Enter what you’ll pay a month, like 400, or leave it empty for the app’s amount.'); return; }
           try { await setTransferPay(card, v); } catch (e) { setError(e instanceof Error ? e.message : String(e)); return; }
+        }
+        if (follow != null && bills?.length) {
+          const { error } = await supabase.from('recurring').update({ card_rule: follow ? 'transfers' : 'statement' }).in('id', bills.map((x) => x.id));
+          if (error) { setError(/check constraint/.test(error.message) ? 'This needs the newest database update (supabase db push).' : error.message); return; }
         }
         const { error } = exists ? await supabase.from('goals').update(row).eq('id', initial.id!) : await supabase.from('goals').insert({ ...row, start_date: today() });
         if (error) setError(error.message); else { toast('Saved'); onSaved(); onClose(); }
@@ -241,6 +253,15 @@ function GoalSheet({ initial, accounts, onClose, onSaved }: { initial: Partial<G
                 placeholderTextColor={t.muted} style={input} />
             </Field>
           )}
+          {cardId && bills && (bills.length ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: t.text }}>The planner's payment follows this plan</Text>
+                <Text style={{ color: t.muted, fontSize: 12 }}>{bills.map((x) => x.name).join(', ')}: your monthly amount above, else the app's, until the last promo ends. Off: the statement balance.</Text>
+              </View>
+              <Switch value={follows} onValueChange={setFollow} accessibilityLabel="The planner's payment follows this plan" />
+            </View>
+          ) : <Text style={{ color: t.muted, fontSize: 12 }}>To plan this card's payment, add a bill that pays it (Bills → +, under “Credit card payment?” pick the card) and choose Transfer plan.</Text>)}
         </>
       ) : (
         <>
