@@ -252,6 +252,19 @@ describe('a payment without the word "payment"', () => {
 });
 
 describe('one monthly payment for a card\'s transfers', () => {
+  it('never steps up, even when a later deadline holds more', () => {
+    // Little ends first, most ends last with no payment between the two last ends: the old plan saved early and jumped at the end.
+    const dueDates = dueDatesUntil('2026-12-10', 16, 13, '2027-10-19');
+    const plan = transferPlan({ transfers: [
+      { id: 'jul', left: 957, apr: 0, promoEnd: '2027-07-16' }, { id: 'aug', left: 1000, apr: 0, promoEnd: '2027-08-03' },
+      { id: 'oct1', left: 1449, apr: 0, promoEnd: '2027-10-19' }, { id: 'oct2', left: 1335, apr: 0, promoEnd: '2027-10-19' },
+    ], regular: 200, regularApr: 21.99, dueDates, extraAt: () => 20, core: 10 });
+    for (let i = 1; i < plan.steps.length; i++) expect(plan.steps[i].perMonth).toBeLessThanOrEqual(plan.steps[i - 1].perMonth);
+    // About (4741 + 200) / 11 + 20.
+    expect(plan.perMonth!).toBeLessThan(520);
+    expect(plan.clears.every((c) => c.on != null)).toBe(true);
+  });
+
   it('counts the due dates before each promo ends', () => {
     // Due the 13th; Dec 10 to Oct 19 2027: Dec 13 … Oct 13 = 11 payments.
     expect(dueDatesUntil('2026-12-10', 16, 13, '2027-10-19')).toHaveLength(11);
@@ -269,7 +282,9 @@ describe('one monthly payment for a card\'s transfers', () => {
     });
     // Until July: the regular 200 and the first transfer's 900 over its 8 payments (plus the charges); then what's left over 3.
     expect(plan.perMonth).toBeGreaterThanOrEqual(Math.ceil(1100 / 8));
-    expect(plan.steps.map((x) => x.until)).toEqual(['2027-07-16', '2027-10-19']);
+    // Steady: 2200 over 11 payments is 200; the early one's 900 (after the 200 regular) fits in 8 payments at that, so one amount does it all.
+    expect(plan.steps.length).toBe(1);
+    expect(plan.steps[0].until).toBe('2027-10-19');
     expect(plan.clears.find((c) => c.id === 'early')!.on! <= '2027-07-16').toBe(true);
     expect(plan.clears.find((c) => c.id === 'late')!.on! <= '2027-10-19').toBe(true);
     expect(plan.clears.find((c) => c.id === 'early')!.payments).toBe(8);

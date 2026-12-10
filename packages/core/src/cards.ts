@@ -307,7 +307,7 @@ export function dueDatesUntil(today: IsoDate, statementDay: number, dueDay: numb
 export interface TransferPlan {
   /** What to pay each month now (the first step); null when no transfer has an end date or it can't be done. */
   perMonth: number | null;
-  /** The payment for each stretch, up to each promo end: the least each month that clears the transfers ending by then, leaving the rest for later. */
+  /** The payment for each stretch, up to each promo end: the least steady amount that still clears everything in time. Never goes up. */
   steps: { until: IsoDate; perMonth: number; payments: number }[];
   /** Of each payment, about what goes to interest, fees and instalments (on average). */
   charges: number;
@@ -321,8 +321,9 @@ export interface TransferPlan {
  * What to pay on a card each month to clear its promo balance transfers in time, paid the way the card shares out a payment
  * (see transferLedger): each payment first covers the statement's interest, fees and instalments (`extraAt`), then the
  * minimum's own part (`core`) goes to the lowest rate (the transfer ending first), and the rest to the regular balance and then
- * the transfers, highest rate first (at the same rate, the one ending first). In steps: up to the first promo end, the least
- * that clears what ends then; from there, the least for the next; and so on. Assumes no new purchases on the card.
+ * the transfers, highest rate first (at the same rate, the one ending first). As steady as it can be: the least amount that,
+ * paid every month, clears each transfer by its promo end; once an early deadline that needed more has passed, it can drop. Assumes no
+ * new purchases on the card.
  */
 export function transferPlan(o: {
   transfers: { id: string; left: number; apr: number | null; promoEnd: IsoDate | null }[];
@@ -378,17 +379,24 @@ export function transferPlan(o: {
     else return { perMonth: null, steps: [], charges: 0, payments: o.dueDates.length, clears: clears(new Map()) };
   }
   if (!stretches.length) return { perMonth: null, steps: [], charges: average(pay(state, o.dueDates, 0)), payments: o.dueDates.length, clears: clears(new Map()) };
+  // Each stretch pays the least steady amount that, kept up to the end, clears every transfer still left by its own promo end.
+  // So the amount never goes up: it holds, or drops once a deadline that needed more has passed.
   const steps: TransferPlan['steps'] = [];
-  for (const s of stretches) {
-    const ok = (st: State) => s.need.every((id) => (st.left.get(id) ?? 0) <= 0.004);
+  for (let k = 0; k < stretches.length; k++) {
+    const rest = stretches.slice(k);
+    const ok = (amount: number) => {
+      let st = state;
+      for (const s of rest) { st = pay(st, s.dates, amount); if (!s.need.every((id) => (st.left.get(id) ?? 0) <= 0.004)) return false; }
+      return true;
+    };
     let lo = 0, hi = Math.ceil([...state.left.values()].reduce((a, b) => a + b, 0) + state.reg + 10_000);
-    if (!ok(pay(state, s.dates, hi))) return { perMonth: null, steps, charges: 0, payments: o.dueDates.length, clears: clears(state.on) };
-    while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (ok(pay(state, s.dates, mid))) hi = mid; else lo = mid + 1; }
-    state = pay(state, s.dates, hi);
-    steps.push({ until: s.until, perMonth: hi, payments: s.dates.length });
+    if (!ok(hi)) return { perMonth: null, steps, charges: 0, payments: o.dueDates.length, clears: clears(state.on) };
+    while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (ok(mid)) hi = mid; else lo = mid + 1; }
+    state = pay(state, stretches[k].dates, hi);
+    steps.push({ until: stretches[k].until, perMonth: hi, payments: stretches[k].dates.length });
   }
-  // Fold steps of the same amount together.
-  const merged = steps.reduce<TransferPlan['steps']>((a, x) => { const l = a[a.length - 1]; if (l && l.perMonth === x.perMonth) { l.until = x.until; l.payments += x.payments; } else a.push({ ...x }); return a; }, []);
+  // Fold steps within $5 of each other together (keeping the earlier, higher amount: it just clears a little early).
+  const merged = steps.reduce<TransferPlan['steps']>((a, x) => { const l = a[a.length - 1]; if (l && l.perMonth - x.perMonth < 5) { l.until = x.until; l.payments += x.payments; } else a.push({ ...x }); return a; }, []);
   return { perMonth: merged[0]?.perMonth ?? null, steps: merged, charges: average(state), payments: used, clears: clears(state.on) };
 }
 
