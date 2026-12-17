@@ -3,7 +3,7 @@
  * Credit cards: the statement cycle from its closing and due days, how much of the last
  * statement is still to pay, an interest estimate if it isn't paid in full, and utilisation.
  */
-import { daysBetween, parseIso, toIso, type IsoDate } from './dates.ts';
+import { addDays, daysBetween, parseIso, toIso, type IsoDate } from './dates.ts';
 import { round2 } from './money.ts';
 import { looksLikePayment, planHeld, planSchedule, type PlanOnCard } from './plans.ts';
 
@@ -197,7 +197,10 @@ export function transferLedger(o: {
   partsAt?: (close: IsoDate, owedAtClose: number) => { core: number; rest: number };
   /** Plan purchases and credits, and the like: not payments. */
   moves?: Set<string>;
-  /** The card's regular (non-promo) balance at a statement close, when it can be told (see regularFromInterest); the transfers make up the rest. */
+  /**
+   * The card's regular (non-promo) balance on average through the cycle that closes on a date, when it can be told (see regularFromInterest).
+   * The ledger turns it into the balance at the close (allowing for when the cycle's payments and charges landed); the transfers make up the rest.
+   */
   regularAt?: (close: IsoDate) => number | null;
   today: IsoDate;
 }): Map<string, TransferLeft[]> {
@@ -229,6 +232,7 @@ export function transferLedger(o: {
     return amount;
   };
   let core = 0, rest = 0; // what's left of the last statement's minimum, in its two parts
+  const moved: { date: IsoDate; by: number }[] = []; // how each transaction changed the regular balance
   const days = [...new Set([...txns.map((t) => t.date), ...list.map(startOf), ...list.filter((t) => t.leftOn).map((t) => t.leftOn!), ...o.closes.filter((c) => c >= start && c <= o.today)])].sort();
   const closes = new Set(o.closes);
   for (const d of days) {
@@ -238,13 +242,14 @@ export function transferLedger(o: {
       const pays = !(x.id && (own.has(x.id) || o.moves?.has(x.id))) && isCardPayment(x);
       const regular = owed - sum() - held(d);
       owed = round2(owed - x.amount);
-      if (!pays) continue;
+      if (!pays) { if (!(x.id && (own.has(x.id) || o.moves?.has(x.id)))) moved.push({ date: d, by: owed - sum() - held(d) - regular }); continue; }
       let p = x.amount;
       const toRest = Math.min(p, rest); rest -= toRest; p -= toRest;
       const toCore = Math.min(p, core); core -= toCore; p -= toCore;
       p += payInto(lowFirst, toCore); // nothing on a transfer: it stays with the regular balance
       const toRegular = Math.min(p, Math.max(0, regular - toRest)); p -= toRegular;
       payInto(highFirst, p);
+      moved.push({ date: d, by: owed - sum() - held(d) - regular });
     }
     for (const t of list) if (t.leftOn === d && t.leftAmount != null && seg.has(t.id)) seg.set(t.id, round2(Math.max(0, t.leftAmount)));
     // Never more on the transfers than the balance leaves room for (a credit the app can't place, a missed transaction).
@@ -252,7 +257,12 @@ export function transferLedger(o: {
     if (sum() > room + 0.004) payInto(highFirst, round2(sum() - Math.max(0, room)));
     // A statement whose interest tells the regular balance: the transfers hold the rest of what's owed (never more than they started at).
     // (A figure typed in from that statement wins.)
-    const regular = closes.has(d) && o.regularAt && !list.some((t) => t.leftOn === d && t.leftAmount != null) ? o.regularAt(d) : null;
+    const average = closes.has(d) && o.regularAt && !list.some((t) => t.leftOn === d && t.leftAmount != null) ? o.regularAt(d) : null;
+    // From the cycle's average to its closing balance: each change counts for the part of the cycle before it landed
+    // (a payment a week before the close lowered the average by only a quarter of itself).
+    const prev = o.closes.filter((c) => c < d).pop() ?? addDays(d, -30), span = Math.max(1, daysBetween(prev, d));
+    const regular = average == null ? null
+      : round2(Math.max(0, average + moved.filter((m) => m.date > prev && m.date <= d).reduce((x, m) => x + (m.by * daysBetween(prev, m.date)) / span, 0)));
     if (regular != null) {
       const target = round2(Math.max(0, owed - held(d) - regular)), have = sum();
       if (have > target + 0.004) payInto(highFirst, round2(have - target));

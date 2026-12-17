@@ -118,7 +118,7 @@ export function TransfersCard({ t, transfers, accounts, onChanged }: { t: Theme;
             {!!r && (
               <Text style={{ color: t.muted, fontSize: 12 }}>
                 About <Text style={{ color: t.text, fontWeight: '600' }}>{formatMoney(r.now)}</Text> on purchases at the regular rate now
-                {r.close ? ` (from the ${formatMoney(r.interest)} interest on the ${shortDate(r.close)} statement: about ${money0(r.atClose ?? 0)} carried then)` : ' (no statement interest to go by yet)'}.
+                {r.close ? ` (from the ${formatMoney(r.interest)} interest on the ${shortDate(r.close)} statement: about ${money0(r.atClose ?? 0)} on average that month, with payments counted from the day they landed)` : ' (no statement interest to go by yet)'}.
               </Text>
             )}
             {goal && pace && (

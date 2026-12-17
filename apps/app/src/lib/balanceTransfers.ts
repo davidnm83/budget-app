@@ -11,7 +11,7 @@ export interface CardTransfer extends BalanceTransfer {
   /** What was left of it on a statement, as the bank shows it (the end of `leftOn`): payments are shared out from there. */
   leftAmount?: number | null; leftOn?: string | null;
   /** The card's regular balance now as the app works it out, and the statement interest it was last set from (the same on each of a card's transfers). */
-  regular?: { now: number; close: string | null; interest: number; atClose: number | null };
+  regular?: { now: number; close: string | null; interest: number; /** The regular balance on average through that statement's cycle. */ atClose: number | null };
   /** The one monthly payment that clears the card's transfers in time (the same on each of a card's transfers), and the due day it goes by. */
   plan?: TransferPlan & { dueDay: number; /** At the amount you chose for the card (accounts.transfer_pay), if any. */ chosen: TransferPace | null };
 }

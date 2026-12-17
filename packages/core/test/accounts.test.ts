@@ -235,10 +235,28 @@ describe('the regular balance from a statement\'s interest', () => {
     const base = { transfers: [t], txns, owedNow: 1900, closes: ['2026-07-15', '2026-08-15'], partsAt: () => ({ core: 10, rest: 0 }), today: '2026-08-31' };
     // Without it: the payments all go to the regular balance (but the $10s).
     expect(leftOn(transferLedger(base).get('a'), '2026-08-31')).toBe(1680);
-    // With it: on Aug 15 the card owed 2200, 600 of it regular, so 1600 on the transfer; then $10 more.
+    // With it: 600 regular on average through the cycle to Aug 15. The Jul 20 payment ($490 of it to the regular balance) came 5 days
+    // into the 31, so it lowered the average by only 5/31 of itself: about 521 regular at the close, and the rest of 2200 on the transfer.
     const h = transferLedger({ ...base, regularAt: (c) => (c === '2026-08-15' ? 600 : null) });
-    expect(leftOn(h.get('a'), '2026-08-15')).toBe(1600);
-    expect(leftOn(h.get('a'), '2026-08-31')).toBe(1590);
+    expect(leftOn(h.get('a'), '2026-08-15')).toBeCloseTo(1679.03, 1);
+    expect(leftOn(h.get('a'), '2026-08-31')).toBeCloseTo(1669.03, 1);
+  });
+
+  it('a payment late in the cycle barely moves the interest, but it still came off the balance', () => {
+    // 1000 at 0% and 500 of purchases. $8.53 of interest at 21.99% over 30 days: about 472 regular on average. A $300 payment
+    // 7 days before the close lowered that average by only 70; at the close the regular balance is about 472 - 230 + 8.53.
+    const t = { id: 'a', fromAccountId: 'x', toAccountId: 'card', amount: 1000, fee: 0, date: '2026-10-20', promoApr: 0, promoEnd: '2027-10-20', inTxnId: 'a-in' };
+    const txns = [
+      { id: 'a-in', date: '2026-10-20', amount: -1000, name: 'BALANCE TRANSFER' },
+      { id: 'b', date: '2026-10-25', amount: -500, name: 'SHOP' },
+      { id: 'p', date: '2026-12-09', amount: 300, name: 'PAYMENT' },
+      { id: 'i', date: '2026-12-16', amount: -8.53, name: 'PURCHASE INTEREST' },
+    ];
+    const avg = regularFromInterest(8.53, 21.99, 30)!;
+    const h = transferLedger({ transfers: [t], txns, owedNow: 1208.53, closes: ['2026-10-16', '2026-11-16', '2026-12-16'], today: '2026-12-17',
+      regularAt: (c) => (c === '2026-12-16' ? avg : null) });
+    const regularAtClose = avg - 300 * (23 / 30) + 8.53;
+    expect(leftOn(h.get('a'), '2026-12-16')).toBeCloseTo(1208.53 - regularAtClose, 0);
   });
 });
 
